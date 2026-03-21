@@ -1,4 +1,5 @@
 mod thumbnail;
+mod ratings;
 
 use serde::Serialize;
 use std::fs;
