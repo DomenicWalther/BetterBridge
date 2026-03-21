@@ -8,6 +8,7 @@ function App() {
   const [selectedFolderPath, setSelectedFolderPath] = useState<string | null>(
     null,
   );
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
   const pickFolder = useCallback(async () => {
     const dir = await open({
@@ -21,7 +22,7 @@ function App() {
   }, []);
 
   return (
-    <div className="flex min-h-screen flex-col bg-zinc-200 text-zinc-950 dark:bg-zinc-950 dark:text-zinc-100">
+    <div className="flex h-screen flex-col overflow-hidden bg-zinc-200 text-zinc-950 dark:bg-zinc-950 dark:text-zinc-100">
       <header className="flex shrink-0 items-center gap-3 border-b border-zinc-300 bg-zinc-100 px-3.5 py-2.5 dark:border-zinc-700 dark:bg-zinc-900">
         <h1 className="m-0 text-lg font-semibold tracking-tight">BetterBridge</h1>
         <button
@@ -42,8 +43,14 @@ function App() {
       </header>
       <div className="flex min-h-0 flex-1">
         <aside
-          className="w-[280px] min-w-[200px] shrink-0 overflow-auto border-r border-zinc-300 bg-zinc-100 py-2 dark:border-zinc-700 dark:bg-zinc-900"
+          id="folder-tree-panel"
+          className={`shrink-0 border-zinc-300 bg-zinc-100 transition-[width] duration-200 ease-out dark:border-zinc-700 dark:bg-zinc-900 ${
+            sidebarCollapsed
+              ? "w-0 min-w-0 overflow-hidden border-r-0 p-0"
+              : "w-[280px] min-w-[200px] overflow-y-auto overflow-x-hidden border-r py-2"
+          }`}
           aria-label="Folder tree"
+          aria-hidden={sidebarCollapsed}
         >
           <FolderTree
             rootPath={rootPath}
@@ -51,8 +58,26 @@ function App() {
             onSelectFolder={setSelectedFolderPath}
           />
         </aside>
-        <main className="min-w-0 flex-1 overflow-auto bg-zinc-50 p-3 px-4 dark:bg-zinc-950">
-          <FileList folderPath={selectedFolderPath} />
+        <button
+          type="button"
+          className="flex w-7 shrink-0 items-stretch justify-center border-r border-zinc-300 bg-zinc-100 px-0 py-0 text-sm text-zinc-600 hover:bg-zinc-200 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800"
+          onClick={() => setSidebarCollapsed((c) => !c)}
+          aria-expanded={!sidebarCollapsed}
+          aria-controls="folder-tree-panel"
+          title={sidebarCollapsed ? "Show folders" : "Hide folders"}
+        >
+          <span className="flex flex-1 items-center justify-center">
+            {sidebarCollapsed ? "▶" : "◀"}
+          </span>
+        </button>
+        <main
+          id="file-browser-main"
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-zinc-50 p-3 px-4 dark:bg-zinc-950"
+        >
+          <FileList
+            folderPath={selectedFolderPath}
+            libraryRoot={rootPath}
+          />
         </main>
       </div>
     </div>
