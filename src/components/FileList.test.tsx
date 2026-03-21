@@ -293,6 +293,53 @@ describe("FileList", () => {
     expect(preventSpy).toHaveBeenCalled();
   });
 
+  it("keyboard Digit0 calls set_rating with stars 0", async () => {
+    vi.mocked(tauri.invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "list_directory") {
+        return [{ name: "a.jpg", path: "/tmp/a.jpg", isDirectory: false }];
+      }
+      if (cmd === "get_ratings") {
+        return [];
+      }
+      if (cmd === "ensure_thumbnail") {
+        return "/cache/a.jpg";
+      }
+      if (cmd === "ensure_preview") {
+        return "/cache/preview.jpg";
+      }
+      if (cmd === "set_rating") {
+        return;
+      }
+      throw new Error(`unexpected invoke: ${cmd}`);
+    });
+
+    render(<FileList folderPath="/tmp" libraryRoot="/tmp" />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /select a\.jpg/i }),
+      ).toBeInTheDocument();
+    });
+
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        code: "Digit0",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(tauri.invoke).toHaveBeenCalledWith("set_rating", {
+        args: {
+          rootPath: "/tmp",
+          path: "/tmp/a.jpg",
+          stars: 0,
+        },
+      });
+    });
+  });
+
   it("does not handle keyboard shortcuts when an input is focused", async () => {
     vi.mocked(tauri.invoke).mockImplementation(async (cmd: string) => {
       if (cmd === "list_directory") {

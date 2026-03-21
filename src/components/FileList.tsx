@@ -123,6 +123,13 @@ const FilmstripThumb = memo(function FilmstripThumb({
     }
   }, [src, path, onThumbReady]);
 
+  useLayoutEffect(() => {
+    if (!selected) return;
+    const el = containerRef.current;
+    if (!el || typeof el.scrollIntoView !== "function") return;
+    el.scrollIntoView({ block: "nearest", inline: "center", behavior: "auto" });
+  }, [selected, path]);
+
   const onStarClick = (n: number) => (e: MouseEvent) => {
     e.stopPropagation();
     if (stars === n && n > 0) {

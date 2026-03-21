@@ -29,7 +29,7 @@ function shortcutsInactive(s: FilmstripKeyboardSnapshot): boolean {
 }
 
 /**
- * Global filmstrip shortcuts: digits 1–5 (and numpad), arrows for prev/next image.
+ * Global filmstrip shortcuts: digits 0–5 (and numpad; 0 clears), arrows for prev/next image.
  * See docs/superpowers/specs/2026-03-22-rating-keyboard-shortcuts-design.md
  */
 export function useFilmstripKeyboard(options: {
@@ -60,14 +60,15 @@ export function useFilmstripKeyboard(options: {
         return;
       }
 
-      const digit = parseRatingKey(e);
-      if (digit === null) return;
+      const keyRating = parseRatingKey(e);
+      if (keyRating === null) return;
 
       const path = s.selectedPath;
       if (!path) return;
 
       const current = s.ratingByPath[path] ?? 0;
-      const stars = resolveToggleRating(current, digit);
+      const stars =
+        keyRating === 0 ? 0 : resolveToggleRating(current, keyRating);
       e.preventDefault();
 
       void (async () => {

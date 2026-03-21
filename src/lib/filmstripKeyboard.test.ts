@@ -9,7 +9,9 @@ import {
 } from "./filmstripKeyboard";
 
 describe("filmstripKeyboard", () => {
-  it("parseRatingKey maps Digit3 and Numpad3", () => {
+  it("parseRatingKey maps Digit0, Digit3, and Numpad3", () => {
+    expect(parseRatingKey({ code: "Digit0" })).toBe(0);
+    expect(parseRatingKey({ code: "Numpad0" })).toBe(0);
     expect(parseRatingKey({ code: "Digit3" })).toBe(3);
     expect(parseRatingKey({ code: "Numpad3" })).toBe(3);
     expect(parseRatingKey({ code: "Digit6" })).toBeNull();

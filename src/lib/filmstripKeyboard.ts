@@ -18,12 +18,15 @@ export function hasBlockingModifiers(e: {
   return e.shiftKey || e.ctrlKey || e.metaKey || e.altKey;
 }
 
+/** 0 = clear; 1–5 = set/toggle per resolveToggleRating. */
 const RATING_CODE_TO_STAR: Record<string, number> = {
+  Digit0: 0,
   Digit1: 1,
   Digit2: 2,
   Digit3: 3,
   Digit4: 4,
   Digit5: 5,
+  Numpad0: 0,
   Numpad1: 1,
   Numpad2: 2,
   Numpad3: 3,
@@ -31,8 +34,10 @@ const RATING_CODE_TO_STAR: Record<string, number> = {
   Numpad5: 5,
 };
 
+/** Returns `0`–`5` for rating keys, or `null` if not a rating key. */
 export function parseRatingKey(e: { code: string }): number | null {
-  return RATING_CODE_TO_STAR[e.code] ?? null;
+  const v = RATING_CODE_TO_STAR[e.code];
+  return v === undefined ? null : v;
 }
 
 export function parseArrowStep(e: { code: string }): -1 | 1 | null {
