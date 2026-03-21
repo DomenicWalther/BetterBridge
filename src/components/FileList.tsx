@@ -114,7 +114,7 @@ function FilmstripThumb({
   return (
     <li ref={containerRef} className="shrink-0">
       <div
-        className={`flex h-[6.75rem] w-[6.5rem] flex-col overflow-hidden rounded-md border-2 bg-white text-left shadow-sm transition-[border-color,box-shadow] dark:bg-zinc-900 ${
+        className={`flex w-[6.5rem] flex-col overflow-hidden rounded-md border-2 bg-white text-left shadow-sm transition-[border-color,box-shadow] dark:bg-zinc-900 ${
           selected
             ? "border-blue-600 ring-2 ring-blue-500/40 dark:border-blue-500"
             : "border-zinc-300 hover:border-zinc-400 dark:border-zinc-600 dark:hover:border-zinc-500"
@@ -126,7 +126,7 @@ function FilmstripThumb({
           title={name}
           aria-label={`Select ${name}`}
           aria-current={selected ? "true" : undefined}
-          className="flex min-h-0 flex-1 flex-col overflow-hidden p-0.5"
+          className="flex h-[4.25rem] shrink-0 flex-col overflow-hidden p-0.5"
         >
           {src && !loadError ? (
             <img
@@ -135,11 +135,17 @@ function FilmstripThumb({
               className="pointer-events-none h-full min-h-0 w-full rounded object-cover"
             />
           ) : (
-            <span className="flex flex-1 items-center justify-center px-1 text-center font-mono text-[10px] leading-tight text-zinc-500">
+            <span className="flex h-full items-center justify-center px-1 text-center font-mono text-[10px] leading-tight text-zinc-500">
               {loadError ? "—" : "…"}
             </span>
           )}
         </button>
+        <p
+          className="shrink-0 border-t border-zinc-200 bg-white px-1 py-0.5 text-center font-mono text-[10px] leading-tight text-zinc-700 dark:border-zinc-600 dark:bg-zinc-900 dark:text-zinc-300"
+          title={name}
+        >
+          <span className="block truncate">{name}</span>
+        </p>
         <div
           className="flex shrink-0 justify-center gap-px border-t border-zinc-200 bg-zinc-50 py-px dark:border-zinc-600 dark:bg-zinc-800/90"
           role="group"
@@ -443,11 +449,15 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
 
         {images.length > 0 ? (
           <div
-            className="shrink-0 border-t border-zinc-200 bg-zinc-50 px-2 py-2 dark:border-zinc-700 dark:bg-zinc-900/80"
+            className="shrink-0 border-t border-zinc-200 bg-zinc-50 px-2 pb-3 pt-2 dark:border-zinc-700 dark:bg-zinc-900/80"
             role="region"
             aria-label="Image filmstrip"
           >
-            <ul className="m-0 flex list-none gap-2 overflow-x-auto overflow-y-hidden pb-1 pt-0.5">
+            {/*
+              Extra bottom padding on the scroll track so the horizontal scrollbar does not
+              cover the star row. Filename sits between thumb and stars.
+            */}
+            <ul className="m-0 flex list-none gap-2 overflow-x-auto overflow-y-hidden pb-2 pt-0.5">
               {images.map((f) => (
                 <FilmstripThumb
                   key={f.path}
