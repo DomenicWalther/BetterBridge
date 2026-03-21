@@ -72,17 +72,17 @@ git commit -m "feat(lib): filmstrip keyboard helpers for ratings and navigation"
 
 ---
 
-### Task 2: Async rating persistence + advance (FileList)
+### Task 2: Async `applyRating` (FileList only — no keyboard yet)
 
 **Files:**
 
 - Modify: `src/components/FileList.tsx`
 
-**Goal:** Keep **`handleRateStar`** as the **mouse** entry point (same signature, no auto-advance): internally call shared **`applyRating(imagePath, stars): Promise<boolean>`** that performs optimistic update, `await invoke("set_rating", …)`, rollback on failure, clears `pendingRatingWritesRef` in `finally`. Return **`true`** iff invoke succeeded.
+**Goal:** Extract shared persistence used later by the hook. Keep **`handleRateStar`** as the **mouse** entry point (same signature, no auto-advance): internally call **`applyRating(imagePath, stars): Promise<boolean>`** that performs optimistic update, `await invoke("set_rating", …)`, rollback on failure, clears `pendingRatingWritesRef` in `finally`. Return **`true`** iff invoke succeeded.
 
-**Keyboard** path: from hook, compute `nextStars` with `resolveToggleRating`, call `await applyRating(path, nextStars)`; if result is `true` and `nextStars` is `1..5`, set `selectedPath` to `nextSelectablePath(paths, selectedPath, +1)` when non-null.
+**Important:** `applyRating` must use **`ratingByPathRef`** for rollback snapshot like today’s `handleRateStar` (lines ~353–376). **Do not** advance `selectedPath` inside `applyRating`—Task 3 will advance only from the keyboard path after `true`.
 
-**Important:** `applyRating` must use **`ratingByPathRef`** for rollback snapshot like today’s `handleRateStar` (lines ~353–376). Do **not** advance selection inside `applyRating`—only the keyboard caller advances, and only after `true`.
+**Out of scope for this task:** `useFilmstripKeyboard`, digit keys, and auto-advance (those land in Task 3).
 
 - [ ] **Step 1:** Introduce `applyRating` async function inside `FileList` (or `useCallback` with deps `[libraryRoot]`) returning `Promise<boolean>`.
 
@@ -99,7 +99,7 @@ git commit -m "refactor(ui): async applyRating for shared set_rating + rollback"
 
 ---
 
-### Task 3: `useFilmstripKeyboard` hook
+### Task 3: `useFilmstripKeyboard` hook + keyboard advance
 
 **Files:**
 
@@ -112,9 +112,19 @@ git commit -m "refactor(ui): async applyRating for shared set_rating + rollback"
 - **`onNavigate(nextPath: string)`** — sets selection to `nextPath` (only called for arrow shortcuts).
 - **`onKeyboardRate(path: string, stars: number)`** — async: `await applyRating(path, stars)`; if success && `stars >= 1` && `stars <= 5`, compute `next = nextSelectablePath(imagePaths, path, +1)` using **current** paths after success; if `next`, call `setSelectedPath(next)`.
 
-**Inactive:** If spec’s inactive conditions hold, return early without `preventDefault`.
+**Inactive (no `preventDefault`, handler returns immediately):** all of the following must be true for shortcuts to run; otherwise no-op:
+
+- `libraryRoot !== null`
+- `entries !== null`
+- `folderPath !== null`
+- `imagePaths.length > 0`
+- `selectedPath !== null`
+
+**Also:** if `isEditableFocused(document.activeElement)` or `hasBlockingModifiers(event)`, no-op.
 
 **Listener:** `window.addEventListener('keydown', handler, true)` (capture) recommended so `preventDefault` applies before scroll; verify in browser. Cleanup on unmount.
+
+**Digit / rating path:** Map `parseRatingKey` → `resolveToggleRating(ratingByPath[selectedPath] ?? 0, digit)` → `onKeyboardRate(selectedPath, stars)`.
 
 - [ ] **Step 1:** Implement `useFilmstripKeyboard.ts`.
 
@@ -135,19 +145,32 @@ git commit -m "feat(ui): filmstrip keyboard shortcuts hook wired in FileList"
 
 **Files:**
 
-- Modify: `src/lib/useFilmstripKeyboard.test.tsx` (optional) and/or `src/components/FileList.test.tsx`
-- Modify: `docs/superpowers/manual-qa-step3.md` or add a short keyboard section to an existing QA doc if present — **only if** the repo already uses that pattern for step features; otherwise skip doc edits (YAGNI).
+- Modify: `src/components/FileList.test.tsx` (required)
+- Create: `src/lib/useFilmstripKeyboard.test.tsx` (optional — only if isolating hook behavior; otherwise cover via `FileList.test.tsx`)
 
-- [ ] **Step 1:** Add tests: mock `applyRating` / state; dispatch `keydown` with `createEvent` or `new KeyboardEvent('keydown', { code: 'Digit4', bubbles: true })` and assert `preventDefault` called when handled (spy). Cover editable focus skip with `document.body.appendChild(input); input.focus()`.
+**Required automated coverage (matches [spec §Testing](../specs/2026-03-22-rating-keyboard-shortcuts-design.md)):**
 
-- [ ] **Step 2:** Extend `FileList.test.tsx` if there is a lightweight pattern for mocking `invoke` (existing tests may already mock Tauri).
+Use the project’s existing Tauri `invoke` mock pattern from `FileList.test.tsx`. Assert:
+
+1. **`set_rating` rejects:** after a keyboard rating attempt, **`selectedPath` is unchanged** from before the attempt (rollback stars per existing tests if applicable).
+2. **Last image, successful `set_rating`:** after keyboard rating **1–5**, **`selectedPath` stays** on the same path (no advance).
+3. **Handled shortcut:** when shortcuts are active, **`preventDefault`** is invoked on the `keydown` event (spy `preventDefault`).
+4. **Editable guard:** with `input` focused, digit/arrow handlers do not **preventDefault** / do not change selection (or assert no navigation/rating side effects).
+
+**Optional:** `preventDefault` + editable skip in a small `useFilmstripKeyboard.test.tsx` if that keeps `FileList.test.tsx` smaller.
+
+- [ ] **Step 1:** Implement the required tests in `src/components/FileList.test.tsx` (extend mocks as needed).
+
+- [ ] **Step 2:** Run `bun run test`; all green.
 
 - [ ] **Step 3:** Manual: `bun run tauri dev` — digits rate, arrows move, last image no advance after rating, input focus disables shortcuts.
 
 - [ ] **Step 4:** Commit
 
 ```bash
-git add src/lib/useFilmstripKeyboard.test.tsx src/components/FileList.test.tsx
+git add src/components/FileList.test.tsx
+# If you added useFilmstripKeyboard.test.tsx:
+git add src/lib/useFilmstripKeyboard.test.tsx
 git commit -m "test: filmstrip keyboard shortcuts"
 ```
 
