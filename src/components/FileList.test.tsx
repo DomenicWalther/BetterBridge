@@ -1,4 +1,5 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as tauri from "@tauri-apps/api/core";
 import { FileList } from "./FileList";
@@ -30,27 +31,40 @@ class IntersectionObserverMock implements IntersectionObserver {
 describe("FileList", () => {
   beforeEach(() => {
     vi.mocked(tauri.invoke).mockReset();
-    global.IntersectionObserver =
+    globalThis.IntersectionObserver =
       IntersectionObserverMock as unknown as typeof IntersectionObserver;
   });
 
   it("prompts to select a folder when folderPath is null", () => {
-    render(<FileList folderPath={null} />);
+    render(<FileList folderPath={null} libraryRoot={null} />);
     expect(
       screen.getByText(/Select a folder in the sidebar/i),
     ).toBeInTheDocument();
   });
 
   it("lists files from invoke and separates image count from other files", async () => {
-    vi.mocked(tauri.invoke).mockResolvedValue([
-      { name: "a.jpg", path: "/tmp/a.jpg", isDirectory: false },
-      { name: "notes.txt", path: "/tmp/notes.txt", isDirectory: false },
-    ]);
+    vi.mocked(tauri.invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "list_directory") {
+        return [
+          { name: "a.jpg", path: "/tmp/a.jpg", isDirectory: false },
+          { name: "notes.txt", path: "/tmp/notes.txt", isDirectory: false },
+        ];
+      }
+      if (cmd === "ensure_thumbnail") {
+        return "/cache/a.jpg";
+      }
+      if (cmd === "get_ratings") {
+        return [];
+      }
+      throw new Error(`unexpected invoke: ${cmd}`);
+    });
 
-    render(<FileList folderPath="/tmp" />);
+    render(<FileList folderPath="/tmp" libraryRoot="/tmp" />);
 
     await waitFor(() => {
-      expect(screen.getByText("a.jpg")).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: /select a\.jpg/i }),
+      ).toBeInTheDocument();
     });
 
     expect(screen.getByText("notes.txt")).toBeInTheDocument();
@@ -61,7 +75,7 @@ describe("FileList", () => {
   it("shows an error message when invoke fails", async () => {
     vi.mocked(tauri.invoke).mockRejectedValue(new Error("Cannot read directory"));
 
-    render(<FileList folderPath="/nope" />);
+    render(<FileList folderPath="/nope" libraryRoot="/nope" />);
 
     await waitFor(() => {
       expect(screen.getByText(/Cannot read directory/)).toBeInTheDocument();
@@ -70,21 +84,28 @@ describe("FileList", () => {
 
   it("calls ensure_thumbnail for each image and shows an accessible thumbnail", async () => {
     vi.mocked(tauri.invoke).mockImplementation(
-      async (cmd: string, args?: Record<string, unknown>) => {
+      async (cmd: string, args?: unknown) => {
         if (cmd === "list_directory") {
           return [
             { name: "a.jpg", path: "/tmp/a.jpg", isDirectory: false },
           ];
         }
         if (cmd === "ensure_thumbnail") {
-          expect(args?.path).toBe("/tmp/a.jpg");
+          expect(
+            args && typeof args === "object" && "path" in args
+              ? (args as { path: string }).path
+              : undefined,
+          ).toBe("/tmp/a.jpg");
           return "/cache/a.jpg";
+        }
+        if (cmd === "get_ratings") {
+          return [];
         }
         throw new Error(`unexpected invoke: ${cmd}`);
       },
     );
 
-    render(<FileList folderPath="/tmp" />);
+    render(<FileList folderPath="/tmp" libraryRoot="/tmp" />);
 
     await waitFor(() => {
       expect(tauri.invoke).toHaveBeenCalledWith("ensure_thumbnail", {
@@ -93,7 +114,7 @@ describe("FileList", () => {
     });
 
     await waitFor(() => {
-      const img = screen.getByRole("img", { name: "Thumbnail of a.jpg" });
+      const img = screen.getByRole("img", { name: "Preview of a.jpg" });
       expect(img.getAttribute("src")).toContain("asset://localhost");
     });
   });
@@ -108,7 +129,7 @@ describe("FileList", () => {
       throw new Error(`unexpected invoke: ${cmd}`);
     });
 
-    render(<FileList folderPath="/tmp" />);
+    render(<FileList folderPath="/tmp" libraryRoot="/tmp" />);
 
     await waitFor(() => {
       expect(screen.getByText("notes.txt")).toBeInTheDocument();
@@ -122,26 +143,79 @@ describe("FileList", () => {
 
   it("still shows the filename when thumbnail generation fails", async () => {
     vi.mocked(tauri.invoke).mockImplementation(
-      async (cmd: string, args?: Record<string, unknown>) => {
+      async (cmd: string, args?: unknown) => {
         if (cmd === "list_directory") {
           return [
             { name: "a.jpg", path: "/tmp/a.jpg", isDirectory: false },
           ];
         }
         if (cmd === "ensure_thumbnail") {
-          expect(args?.path).toBe("/tmp/a.jpg");
+          expect(
+            args && typeof args === "object" && "path" in args
+              ? (args as { path: string }).path
+              : undefined,
+          ).toBe("/tmp/a.jpg");
           throw new Error("decode failed");
+        }
+        if (cmd === "get_ratings") {
+          return [];
         }
         throw new Error(`unexpected invoke: ${cmd}`);
       },
     );
 
-    render(<FileList folderPath="/tmp" />);
+    render(<FileList folderPath="/tmp" libraryRoot="/tmp" />);
 
     await waitFor(() => {
-      expect(screen.getByText("a.jpg")).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: /select a\.jpg/i }),
+      ).toBeInTheDocument();
     });
 
-    expect(screen.queryByRole("img")).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        screen.getByRole("img", { name: "Preview of a.jpg" }),
+      ).toBeInTheDocument();
+    });
+    const filmstrip = screen.getByRole("region", { name: /image filmstrip/i });
+    expect(within(filmstrip).queryByRole("img")).not.toBeInTheDocument();
+  });
+
+  it("calls get_ratings and set_rating when a star is clicked", async () => {
+    const user = userEvent.setup();
+    vi.mocked(tauri.invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "list_directory") {
+        return [{ name: "a.jpg", path: "/tmp/a.jpg", isDirectory: false }];
+      }
+      if (cmd === "get_ratings") {
+        return [];
+      }
+      if (cmd === "ensure_thumbnail") {
+        return "/cache/a.jpg";
+      }
+      if (cmd === "set_rating") {
+        return;
+      }
+      throw new Error(`unexpected invoke: ${cmd}`);
+    });
+
+    render(<FileList folderPath="/tmp" libraryRoot="/tmp" />);
+
+    await waitFor(() => {
+      expect(tauri.invoke).toHaveBeenCalledWith("get_ratings", {
+        rootPath: "/tmp",
+        paths: ["/tmp/a.jpg"],
+      });
+    });
+
+    await user.click(screen.getByRole("button", { name: /rate 5 stars/i }));
+
+    await waitFor(() => {
+      expect(tauri.invoke).toHaveBeenCalledWith("set_rating", {
+        rootPath: "/tmp",
+        path: "/tmp/a.jpg",
+        stars: 5,
+      });
+    });
   });
 });
