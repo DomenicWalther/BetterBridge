@@ -9,7 +9,9 @@ import {
 } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { isImageFilename } from "../lib/isImageFilename";
+import { withPreviewConcurrency } from "../lib/previewLimiter";
 import { withThumbnailConcurrency } from "../lib/thumbnailLimiter";
+import { useNavigationHeat } from "../lib/useNavigationHeat";
 import {
   useFilmstripKeyboard,
   type FilmstripKeyboardSnapshot,
@@ -252,6 +254,10 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
   /** Sharp preview layer finished decoding (on top of 256px thumb). */
   const [sharpPreviewReady, setSharpPreviewReady] = useState(false);
 
+  const isHot = useNavigationHeat(selectedPath);
+  const isHotRef = useRef(isHot);
+  isHotRef.current = isHot;
+
   const registerThumb = useCallback((path: string, url: string) => {
     setThumbByPath((prev) => (prev[path] === url ? prev : { ...prev, [path]: url }));
   }, []);
@@ -266,6 +272,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
   const prefetchingPreviewRef = useRef<Set<string>>(new Set());
 
   const prefetchPreviewIfNeeded = useCallback((path: string) => {
+    if (isHotRef.current) return;
     if (previewUrlRef.current[path]) return;
     if (prefetchingPreviewRef.current.has(path)) return;
     prefetchingPreviewRef.current.add(path);
@@ -429,7 +436,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
 
   /** After listing completes, warm thumbnails for the whole folder in the background. */
   useEffect(() => {
-    if (entries === null) return;
+    if (entries === null || isHot) return;
     const imgs = entries
       .filter((e) => !e.isDirectory)
       .filter((f) => isImageFilename(f.name));
@@ -455,7 +462,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     return () => {
       cancelled = true;
     };
-  }, [entries, registerThumb]);
+  }, [entries, registerThumb, isHot]);
 
   /** Resolve selection thumb immediately (not behind filmstrip concurrency). */
   useEffect(() => {
@@ -491,7 +498,9 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     const path = selectedPath;
     void (async () => {
       try {
-        const url = await ensurePreviewForMain(path);
+        const url = await withPreviewConcurrency(isHot ? 1 : 4, () =>
+          ensurePreviewForMain(path),
+        );
         if (cancelled) return;
         setPreviewUrlByPath((prev) =>
           prev[path] === url ? prev : { ...prev, [path]: url },
@@ -503,10 +512,11 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     return () => {
       cancelled = true;
     };
-  }, [selectedPath]);
+  }, [selectedPath, isHot]);
 
   /** Prefetch previous/next bounded previews for snappier filmstrip navigation. */
   useEffect(() => {
+    if (isHot) return;
     if (!selectedPath || images.length === 0) return;
     const i = images.findIndex((f) => f.path === selectedPath);
     if (i < 0) return;
@@ -514,7 +524,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     for (const f of neighbors) {
       prefetchPreviewIfNeeded(f.path);
     }
-  }, [selectedPath, images, prefetchPreviewIfNeeded]);
+  }, [selectedPath, images, prefetchPreviewIfNeeded, isHot]);
 
   keyboardSnapshotRef.current = {
     folderPath,
