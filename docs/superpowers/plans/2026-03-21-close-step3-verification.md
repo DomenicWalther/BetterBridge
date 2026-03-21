@@ -110,11 +110,11 @@ bun run tauri dev
 - [ ] **Step 1: Commit**
 
 ```bash
-git add src-tauri/src/thumbnail.rs docs/superpowers/
+git add scripts/verify-step3.sh src-tauri/src/thumbnail.rs docs/superpowers/
 git commit -m "fix(test): allow BETTERBRIDGE_THUMBNAIL_CACHE for thumbnail tests; docs: Step 3 verification plan"
 ```
 
-Adjust paths if your repo layout differs. Initialize git first if needed: `git init`.
+Adjust paths if your repo layout differs. Initialize git first if needed: `git init`. Include `scripts/verify-step3.sh` whenever that file ships with the change.
 
 ---
 

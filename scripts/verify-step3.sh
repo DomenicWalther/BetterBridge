@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Step 3 (thumbnail pipeline) — automated verification: Rust + frontend tests.
-# Run from anywhere: ./scripts/verify-step3.sh
+# Invoke by path from any cwd, e.g. ./scripts/verify-step3.sh or /path/to/repo/scripts/verify-step3.sh
 # Frontend: prefers `bun run test`; `npm run test` is equivalent (vitest run).
 
 set -euo pipefail

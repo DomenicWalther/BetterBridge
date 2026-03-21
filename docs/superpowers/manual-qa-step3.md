@@ -24,7 +24,7 @@ Folder with images + non-images: non-images show without `ensure_thumbnail` (fil
 
 ## 5. Failure path
 
-A file that cannot be thumbnailed still shows the filename; optional: no broken `<img>` (see `FileList.test.tsx` — “thumbnail generation fails”).
+A file that cannot be thumbnailed still shows the filename; optional: no broken `<img>` (see `src/components/FileList.test.tsx` — “thumbnail generation fails”).
 
 ## 6. (Optional) RAW
 
