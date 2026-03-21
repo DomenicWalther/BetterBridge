@@ -1,6 +1,8 @@
 mod thumbnail;
 mod ratings;
 
+use ratings::{get_ratings, set_rating, RatingsState};
+
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -112,7 +114,13 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![list_directory, ensure_thumbnail])
+        .manage(RatingsState::default())
+        .invoke_handler(tauri::generate_handler![
+            list_directory,
+            ensure_thumbnail,
+            get_ratings,
+            set_rating
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

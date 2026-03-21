@@ -1,1 +1,401 @@
 //! Star ratings stored under `{libraryRoot}/.betterbridge/ratings.sqlite`.
+
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::State;
+
+/// Extension set must match [isImageFilename.ts](../../../src/lib/isImageFilename.ts).
+fn is_image_filename(name: &str) -> bool {
+    let i = match name.rfind('.') {
+        Some(i) => i,
+        None => return false,
+    };
+    let ext = name[i + 1..].to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "jpg" | "jpeg"
+            | "jfif"
+            | "png"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "tiff"
+            | "tif"
+            | "heic"
+            | "heif"
+            | "cr2"
+            | "nef"
+            | "nrw"
+            | "arw"
+            | "dng"
+            | "orf"
+            | "raw"
+            | "rw2"
+            | "pef"
+    )
+}
+
+fn canonical_root(path: &str) -> Result<PathBuf, String> {
+    let p = Path::new(path);
+    if p.as_os_str().is_empty() {
+        return Err("Path is empty".into());
+    }
+    std::fs::canonicalize(p).map_err(|e| format!("Invalid path: {e}"))
+}
+
+fn rel_path_from_root(root: &Path, file: &Path) -> Result<String, String> {
+    let rel = file
+        .strip_prefix(root)
+        .map_err(|_| "File path is not under library root".to_string())?;
+    if rel.as_os_str().is_empty() {
+        return Err("Invalid path".to_string());
+    }
+    Ok(rel.to_string_lossy().replace('\\', "/"))
+}
+
+fn betterbridge_dir(root: &Path) -> PathBuf {
+    root.join(".betterbridge")
+}
+
+fn open_or_create_db(root: &Path) -> Result<Connection, String> {
+    let dir = betterbridge_dir(root);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create .betterbridge: {e}"))?;
+    let db_path = dir.join("ratings.sqlite");
+    let conn = Connection::open(&db_path).map_err(|e| format!("Cannot open ratings DB: {e}"))?;
+    conn.pragma_update(None, "journal_mode", "WAL")
+        .map_err(|e| e.to_string())?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))
+        .map_err(|e| e.to_string())?;
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS ratings (
+          rel_path TEXT PRIMARY KEY NOT NULL,
+          stars INTEGER NOT NULL CHECK (stars >= 1 AND stars <= 5),
+          updated_at INTEGER NOT NULL
+        );
+        "#,
+    )
+    .map_err(|e| format!("Schema init: {e}"))?;
+    Ok(conn)
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub struct RatingsState {
+    inner: Mutex<Option<(String, Connection)>>,
+}
+
+impl Default for RatingsState {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(None),
+        }
+    }
+}
+
+impl RatingsState {
+    fn with_conn<T>(
+        &self,
+        root_path: &str,
+        f: impl FnOnce(&mut Connection) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let root_canon = canonical_root(root_path)?;
+        let root_key = root_canon.to_string_lossy().to_string();
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Ratings lock poisoned".to_string())?;
+        let need_new = match guard.as_ref() {
+            Some((cached, _)) => cached != &root_key,
+            None => true,
+        };
+        if need_new {
+            *guard = Some((root_key, open_or_create_db(&root_canon)?));
+        }
+        let (_, conn) = guard
+            .as_mut()
+            .ok_or_else(|| "Ratings connection missing".to_string())?;
+        f(conn)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RatingRow {
+    pub path: String,
+    pub stars: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetRatingsArgs {
+    pub root_path: String,
+    pub paths: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetRatingArgs {
+    pub root_path: String,
+    pub path: String,
+    pub stars: u8,
+}
+
+pub fn get_ratings_inner(state: &RatingsState, args: GetRatingsArgs) -> Result<Vec<RatingRow>, String> {
+    if args.paths.is_empty() {
+        return Ok(vec![]);
+    }
+    let root_canon = canonical_root(&args.root_path)?;
+    let mut rel_paths: Vec<String> = Vec::new();
+    let mut abs_by_rel: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+
+    for p in &args.paths {
+        let file = canonical_root(p)?;
+        if !file.starts_with(&root_canon) {
+            return Err("File path is not under library root".to_string());
+        }
+        let name = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "Invalid file name".to_string())?;
+        if !is_image_filename(name) {
+            return Err(format!("Not an image file: {name}"));
+        }
+        let rel = rel_path_from_root(&root_canon, &file)?;
+        let abs = file.to_string_lossy().to_string();
+        abs_by_rel.insert(rel.clone(), abs);
+        rel_paths.push(rel);
+    }
+
+    rel_paths.sort();
+    rel_paths.dedup();
+
+    state.with_conn(&args.root_path, |conn| {
+        if rel_paths.is_empty() {
+            return Ok(vec![]);
+        }
+        let placeholders = (0..rel_paths.len())
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("SELECT rel_path, stars FROM ratings WHERE rel_path IN ({placeholders})");
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query(rusqlite::params_from_iter(rel_paths.iter()))
+            .map_err(|e| e.to_string())?;
+
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let rel: String = row.get(0).map_err(|e| e.to_string())?;
+            let stars_i: i64 = row.get(1).map_err(|e| e.to_string())?;
+            let stars = u8::try_from(stars_i).map_err(|_| "Invalid stars in DB".to_string())?;
+            let path = abs_by_rel
+                .get(&rel)
+                .cloned()
+                .unwrap_or_else(|| root_canon.join(&rel).to_string_lossy().to_string());
+            out.push(RatingRow { path, stars });
+        }
+        Ok(out)
+    })
+}
+
+pub fn set_rating_inner(state: &RatingsState, args: SetRatingArgs) -> Result<(), String> {
+    if args.stars > 5 {
+        return Err("stars must be 0..=5".to_string());
+    }
+    let root_canon = canonical_root(&args.root_path)?;
+    let file = canonical_root(&args.path)?;
+    if !file.starts_with(&root_canon) {
+        return Err("File path is not under library root".to_string());
+    }
+    let name = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Invalid file name".to_string())?;
+    if !is_image_filename(name) {
+        return Err(format!("Not an image file: {name}"));
+    }
+    let rel = rel_path_from_root(&root_canon, &file)?;
+
+    state.with_conn(&args.root_path, |conn| {
+        if args.stars == 0 {
+            conn.execute("DELETE FROM ratings WHERE rel_path = ?1", [&rel])
+                .map_err(|e| e.to_string())?;
+        } else {
+            let t = now_ms();
+            conn.execute(
+                "INSERT OR REPLACE INTO ratings (rel_path, stars, updated_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![rel, args.stars as i64, t],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+}
+
+#[tauri::command]
+pub fn get_ratings(state: State<'_, RatingsState>, args: GetRatingsArgs) -> Result<Vec<RatingRow>, String> {
+    get_ratings_inner(&state, args)
+}
+
+#[tauri::command]
+pub fn set_rating(state: State<'_, RatingsState>, args: SetRatingArgs) -> Result<(), String> {
+    set_rating_inner(&state, args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn rel_path_nested() {
+        let dir = tempdir().unwrap();
+        let photo = dir.path().join("photo");
+        fs::create_dir(&photo).unwrap();
+        let jpg = photo.join("a.jpg");
+        fs::File::create(&jpg).unwrap();
+        let root = dir.path();
+        let rel = rel_path_from_root(root, &jpg).unwrap();
+        assert_eq!(rel, "photo/a.jpg");
+    }
+
+    #[test]
+    fn outside_root_rejected() {
+        let dir = tempdir().unwrap();
+        let other = tempdir().unwrap();
+        let f = other.path().join("x.jpg");
+        fs::File::create(&f).unwrap();
+        assert!(rel_path_from_root(dir.path(), &f).is_err());
+    }
+
+    #[test]
+    fn image_ext() {
+        assert!(!is_image_filename("x.txt"));
+        assert!(is_image_filename("x.JPG"));
+    }
+
+    #[test]
+    fn round_trip() {
+        let state = RatingsState::default();
+        let dir = tempdir().unwrap();
+        let jpg = dir.path().join("a.jpg");
+        fs::File::create(&jpg).unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let path = jpg.to_string_lossy().to_string();
+        set_rating_inner(
+            &state,
+            SetRatingArgs {
+                root_path: root.clone(),
+                path: path.clone(),
+                stars: 3,
+            },
+        )
+        .unwrap();
+        let rows = get_ratings_inner(
+            &state,
+            GetRatingsArgs {
+                root_path: root,
+                paths: vec![path],
+            },
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].stars, 3);
+    }
+
+    #[test]
+    fn set_zero_clears() {
+        let state = RatingsState::default();
+        let dir = tempdir().unwrap();
+        let jpg = dir.path().join("a.jpg");
+        fs::File::create(&jpg).unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let path = jpg.to_string_lossy().to_string();
+        set_rating_inner(
+            &state,
+            SetRatingArgs {
+                root_path: root.clone(),
+                path: path.clone(),
+                stars: 4,
+            },
+        )
+        .unwrap();
+        set_rating_inner(
+            &state,
+            SetRatingArgs {
+                root_path: root.clone(),
+                path: path.clone(),
+                stars: 0,
+            },
+        )
+        .unwrap();
+        let rows = get_ratings_inner(
+            &state,
+            GetRatingsArgs {
+                root_path: root,
+                paths: vec![path],
+            },
+        )
+        .unwrap();
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn switch_root_uses_second_db() {
+        let state = RatingsState::default();
+        let dir1 = tempdir().unwrap();
+        let dir2 = tempdir().unwrap();
+        let a1 = dir1.path().join("a.jpg");
+        let a2 = dir2.path().join("b.jpg");
+        fs::File::create(&a1).unwrap();
+        fs::File::create(&a2).unwrap();
+        let r1 = dir1.path().to_string_lossy().to_string();
+        let r2 = dir2.path().to_string_lossy().to_string();
+        set_rating_inner(
+            &state,
+            SetRatingArgs {
+                root_path: r1.clone(),
+                path: a1.to_string_lossy().to_string(),
+                stars: 2,
+            },
+        )
+        .unwrap();
+        set_rating_inner(
+            &state,
+            SetRatingArgs {
+                root_path: r2.clone(),
+                path: a2.to_string_lossy().to_string(),
+                stars: 5,
+            },
+        )
+        .unwrap();
+        let rows1 = get_ratings_inner(
+            &state,
+            GetRatingsArgs {
+                root_path: r1,
+                paths: vec![a1.to_string_lossy().to_string()],
+            },
+        )
+        .unwrap();
+        let rows2 = get_ratings_inner(
+            &state,
+            GetRatingsArgs {
+                root_path: r2,
+                paths: vec![a2.to_string_lossy().to_string()],
+            },
+        )
+        .unwrap();
+        assert_eq!(rows1[0].stars, 2);
+        assert_eq!(rows2[0].stars, 5);
+    }
+}
