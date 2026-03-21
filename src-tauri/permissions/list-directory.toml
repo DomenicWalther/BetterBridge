@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-list-directory"
+description = "Allows listing directory contents for folder navigation."
+commands.allow = ["list_directory"]

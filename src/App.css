@@ -1,0 +1,284 @@
+:root {
+  font-family: Inter, system-ui, Avenir, Helvetica, Arial, sans-serif;
+  font-size: 15px;
+  line-height: 1.45;
+  font-weight: 400;
+  color: #0f0f0f;
+  background-color: #e8e8ea;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+}
+
+.app {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.app-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  background: #f4f4f5;
+  border-bottom: 1px solid #c8c8cc;
+  flex-shrink: 0;
+}
+
+.app-title {
+  margin: 0;
+  font-size: 1.1rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.app-btn {
+  border-radius: 8px;
+  border: 1px solid #b0b0b8;
+  padding: 0.45em 0.9em;
+  font-size: 0.95rem;
+  font-weight: 500;
+  font-family: inherit;
+  color: #0f0f0f;
+  background: #fff;
+  cursor: pointer;
+}
+
+.app-btn:hover {
+  border-color: #396cd8;
+  background: #fafafa;
+}
+
+.app-root-label {
+  font-size: 0.8rem;
+  color: #555;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.app-body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+.app-sidebar {
+  width: 280px;
+  min-width: 200px;
+  background: #f0f0f2;
+  border-right: 1px solid #c8c8cc;
+  overflow: auto;
+  padding: 8px 0;
+}
+
+.app-main {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  background: #fafafa;
+  padding: 12px 16px;
+}
+
+/* Folder tree */
+.folder-tree--empty {
+  padding: 12px 14px;
+}
+
+.folder-tree__hint {
+  margin: 0;
+  font-size: 0.9rem;
+  color: #666;
+}
+
+.folder-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px 4px 6px;
+  cursor: pointer;
+  user-select: none;
+  border-radius: 4px;
+}
+
+.folder-row:hover {
+  background: rgba(0, 0, 0, 0.05);
+}
+
+.folder-row--root {
+  font-weight: 600;
+}
+
+.folder-row--selected {
+  background: rgba(57, 108, 216, 0.18);
+}
+
+.folder-chevron {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  font-size: 10px;
+  line-height: 1;
+  color: #444;
+  flex-shrink: 0;
+  border-radius: 4px;
+}
+
+.folder-chevron:hover {
+  background: rgba(0, 0, 0, 0.08);
+}
+
+.folder-chevron--spacer {
+  display: inline-block;
+  width: 22px;
+  flex-shrink: 0;
+}
+
+.folder-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.folder-loading {
+  font-size: 0.85rem;
+  color: #888;
+  padding-top: 2px;
+  padding-bottom: 4px;
+}
+
+/* File list */
+.file-list--empty,
+.file-list--loading,
+.file-list--error {
+  color: #555;
+  font-size: 0.95rem;
+}
+
+.file-list__header {
+  margin-bottom: 10px;
+}
+
+.file-list__count {
+  font-size: 0.85rem;
+  color: #555;
+  font-weight: 500;
+}
+
+.file-list__ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.file-list__li {
+  padding: 6px 10px;
+  border-radius: 4px;
+  background: #fff;
+  border: 1px solid #e0e0e4;
+  font-size: 0.88rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+    monospace;
+}
+
+.file-list__li--image {
+  border-left: 3px solid #396cd8;
+}
+
+.file-list__name {
+  word-break: break-all;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color: #e8e8ea;
+    background-color: #1a1a1c;
+  }
+
+  .app-toolbar {
+    background: #242428;
+    border-bottom-color: #3a3a40;
+  }
+
+  .app-btn {
+    color: #e8e8ea;
+    background: #2c2c30;
+    border-color: #505058;
+  }
+
+  .app-btn:hover {
+    background: #343438;
+    border-color: #5a8fd8;
+  }
+
+  .app-root-label {
+    color: #aaa;
+  }
+
+  .app-sidebar {
+    background: #202024;
+    border-right-color: #3a3a40;
+  }
+
+  .app-main {
+    background: #1a1a1c;
+  }
+
+  .folder-tree__hint {
+    color: #999;
+  }
+
+  .folder-row:hover {
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .folder-row--selected {
+    background: rgba(57, 108, 216, 0.35);
+  }
+
+  .folder-chevron {
+    color: #bbb;
+  }
+
+  .folder-chevron:hover {
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .folder-loading {
+    color: #777;
+  }
+
+  .file-list--empty,
+  .file-list--loading,
+  .file-list--error {
+    color: #aaa;
+  }
+
+  .file-list__count {
+    color: #aaa;
+  }
+
+  .file-list__li {
+    background: #242428;
+    border-color: #3a3a40;
+  }
+}
