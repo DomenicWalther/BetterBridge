@@ -29,6 +29,8 @@
 
 - Run: `src-tauri/` (crate tests)
 
+- **Canonical automated check (Tasks 1–2):** from repo root, run `./scripts/verify-step3.sh` — runs `cargo test` in `src-tauri/` and frontend tests (`bun run test`, or `npm run test` if `bun` is unavailable).
+
 - [x] **Step 1: Run Rust tests**
 
 ```bash
@@ -47,6 +49,8 @@ Expected: all tests pass (`lib` tests: `list_directory`, `thumbnail` cache / emb
 
 - Run: repo root
 
+- **Automated:** same `./scripts/verify-step3.sh` as Task 1 (covers Vitest).
+
 - [x] **Step 1: Run Vitest**
 
 ```bash
@@ -62,6 +66,8 @@ Expected: all tests pass (including `FileList` thumbnail invoke / `convertFileSr
 ### Task 3: Manual QA (Standard gate — human)
 
 **Files:**
+
+- Human checklist (copy-paste): [manual-qa-step3.md](../manual-qa-step3.md)
 
 - [ ] **Step 1: Dev app**
 
