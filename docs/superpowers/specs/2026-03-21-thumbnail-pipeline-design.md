@@ -48,8 +48,8 @@ Steps 1–2 are done: Tauri + React app, `list_directory`, folder tree, and file
 
 **Implementation:** Present in-repo (`ensure_thumbnail`, `thumbnail.rs`, `FileList` / `ThumbnailCell`, asset protocol scope). See [2026-03-21-close-step3-verification.md](../plans/2026-03-21-close-step3-verification.md) for the Standard gate checklist.
 
-**Automated verification (2026-03-21):** `cargo test` in `src-tauri` (6 tests) and `bun run test` / `vitest run` at repo root (14 tests) — all passing.
+**Automated verification:** From repo root run `./scripts/verify-step3.sh` (Rust + Vitest). Last run on 2026-03-21: all passing (`cargo test` in `src-tauri`, `bun run test` at repo root).
 
 **Cache override:** `BETTERBRIDGE_THUMBNAIL_CACHE` may be set to an absolute directory to redirect the thumbnail cache (default remains `~/.betterbridge/thumbnails/`). Used by unit tests and optional tooling.
 
-**Manual QA:** Pending human run — open a large image folder, scroll (lazy load), revisit folder (cache hit), sample RAW with embedded preview; confirm non-images list without `ensure_thumbnail`; confirm failed decode still shows filename (see `FileList.test.tsx`).
+**Manual QA:** Pending human run — follow [manual-qa-step3.md](../manual-qa-step3.md); then update this line with date and any findings.
