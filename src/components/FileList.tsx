@@ -147,7 +147,7 @@ function FilmstripThumb({
           <span className="block truncate">{name}</span>
         </p>
         <div
-          className="flex shrink-0 justify-center gap-px border-t border-zinc-200 bg-zinc-50 py-px dark:border-zinc-600 dark:bg-zinc-800/90"
+          className="relative z-10 flex min-h-[1.75rem] shrink-0 justify-center gap-px border-t border-zinc-200 bg-zinc-50 py-0.5 dark:border-zinc-600 dark:bg-zinc-800/90"
           role="group"
           aria-label={`Rating for ${name}`}
         >
@@ -158,7 +158,7 @@ function FilmstripThumb({
               onClick={onStarClick(n)}
               aria-label={`Rate ${n} star${n === 1 ? "" : "s"}`}
               aria-pressed={stars === n}
-              className={`min-w-0 flex-1 rounded px-0 py-0 text-[11px] leading-none transition-colors ${
+              className={`min-w-0 flex-1 rounded px-0 py-1 text-[11px] leading-none transition-colors ${
                 n <= stars
                   ? "text-amber-500 hover:text-amber-400"
                   : "text-zinc-300 hover:text-zinc-400 dark:text-zinc-600 dark:hover:text-zinc-500"
@@ -256,11 +256,14 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
           paths: imgs.map((i) => i.path),
         });
         if (cancelled) return;
-        const m: Record<string, number> = {};
-        for (const r of rows) {
-          m[r.path] = r.stars;
-        }
-        setRatingByPath(m);
+        // Merge so a slow get_ratings response cannot wipe a newer optimistic rating.
+        setRatingByPath((prev) => {
+          const next = { ...prev };
+          for (const r of rows) {
+            next[r.path] = r.stars;
+          }
+          return next;
+        });
       } catch (err) {
         console.error(err);
         if (!cancelled) {
@@ -449,15 +452,15 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
 
         {images.length > 0 ? (
           <div
-            className="shrink-0 border-t border-zinc-200 bg-zinc-50 px-2 pb-3 pt-2 dark:border-zinc-700 dark:bg-zinc-900/80"
+            className="shrink-0 border-t border-zinc-200 bg-zinc-50 px-2 pt-2 dark:border-zinc-700 dark:bg-zinc-900/80"
             role="region"
             aria-label="Image filmstrip"
           >
             {/*
-              Extra bottom padding on the scroll track so the horizontal scrollbar does not
-              cover the star row. Filename sits between thumb and stars.
+              Large bottom padding so the horizontal scrollbar track sits below the star row
+              (overlay scrollbars otherwise sit on top of the last row of pixels).
             */}
-            <ul className="m-0 flex list-none gap-2 overflow-x-auto overflow-y-hidden pb-2 pt-0.5">
+            <ul className="m-0 flex list-none gap-2 overflow-x-auto overflow-y-hidden pb-10 pt-0.5">
               {images.map((f) => (
                 <FilmstripThumb
                   key={f.path}

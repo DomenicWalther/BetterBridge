@@ -155,7 +155,8 @@ pub fn get_ratings_inner(state: &RatingsState, args: GetRatingsArgs) -> Result<V
     }
     let root_canon = canonical_root(&args.root_path)?;
     let mut rel_paths: Vec<String> = Vec::new();
-    let mut abs_by_rel: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // Map rel_path → original path from the request (matches `list_directory` paths; not canonical).
+    let mut rel_to_display: std::collections::HashMap<String, String> = std::collections::HashMap::new();
 
     for p in &args.paths {
         let file = canonical_root(p)?;
@@ -170,8 +171,7 @@ pub fn get_ratings_inner(state: &RatingsState, args: GetRatingsArgs) -> Result<V
             return Err(format!("Not an image file: {name}"));
         }
         let rel = rel_path_from_root(&root_canon, &file)?;
-        let abs = file.to_string_lossy().to_string();
-        abs_by_rel.insert(rel.clone(), abs);
+        rel_to_display.insert(rel.clone(), p.clone());
         rel_paths.push(rel);
     }
 
@@ -197,7 +197,7 @@ pub fn get_ratings_inner(state: &RatingsState, args: GetRatingsArgs) -> Result<V
             let rel: String = row.get(0).map_err(|e| e.to_string())?;
             let stars_i: i64 = row.get(1).map_err(|e| e.to_string())?;
             let stars = u8::try_from(stars_i).map_err(|_| "Invalid stars in DB".to_string())?;
-            let path = abs_by_rel
+            let path = rel_to_display
                 .get(&rel)
                 .cloned()
                 .unwrap_or_else(|| root_canon.join(&rel).to_string_lossy().to_string());
@@ -348,6 +348,36 @@ mod tests {
         )
         .unwrap();
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn get_ratings_path_matches_request_not_only_canonical() {
+        let state = RatingsState::default();
+        let dir = tempdir().unwrap();
+        let jpg = dir.path().join("a.jpg");
+        fs::File::create(&jpg).unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let requested = jpg.to_string_lossy().to_string();
+        set_rating_inner(
+            &state,
+            SetRatingArgs {
+                root_path: root.clone(),
+                path: requested.clone(),
+                stars: 4,
+            },
+        )
+        .unwrap();
+        let rows = get_ratings_inner(
+            &state,
+            GetRatingsArgs {
+                root_path: root,
+                paths: vec![requested.clone()],
+            },
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, requested);
+        assert_eq!(rows[0].stars, 4);
     }
 
     #[test]
