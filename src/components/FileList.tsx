@@ -117,16 +117,18 @@ function FilmstripThumb({
         className={`flex w-[6.5rem] flex-col overflow-hidden rounded-md border-2 bg-white text-left shadow-sm transition-[border-color,box-shadow] dark:bg-zinc-900 ${
           selected
             ? "border-blue-600 ring-2 ring-blue-500/40 dark:border-blue-500"
-            : "border-zinc-300 hover:border-zinc-400 dark:border-zinc-600 dark:hover:border-zinc-500"
+            : stars > 0
+              ? "border-amber-400/80 dark:border-amber-600/70"
+              : "border-zinc-300 hover:border-zinc-400 dark:border-zinc-600 dark:hover:border-zinc-500"
         }`}
       >
         <button
           type="button"
           onClick={onSelect}
           title={name}
-          aria-label={`Select ${name}`}
+          aria-label={`Select ${name}${stars > 0 ? `, rated ${stars} of 5` : ", not rated"}`}
           aria-current={selected ? "true" : undefined}
-          className="flex h-[4.25rem] shrink-0 flex-col overflow-hidden p-0.5"
+          className="relative flex h-[4.25rem] shrink-0 flex-col overflow-hidden p-0.5"
         >
           {src && !loadError ? (
             <img
@@ -139,6 +141,14 @@ function FilmstripThumb({
               {loadError ? "—" : "…"}
             </span>
           )}
+          {stars > 0 ? (
+            <span
+              className="pointer-events-none absolute right-1 top-1 flex min-w-[1.25rem] items-center justify-center rounded-md border border-amber-600/25 bg-amber-500 px-1 py-0.5 text-[9px] font-bold leading-none text-white shadow-sm dark:border-amber-400/30 dark:bg-amber-600"
+              aria-hidden
+            >
+              {stars}
+            </span>
+          ) : null}
         </button>
         <p
           className="shrink-0 border-t border-zinc-200 bg-white px-1 py-0.5 text-center font-mono text-[10px] leading-tight text-zinc-700 dark:border-zinc-600 dark:bg-zinc-900 dark:text-zinc-300"
@@ -147,9 +157,15 @@ function FilmstripThumb({
           <span className="block truncate">{name}</span>
         </p>
         <div
-          className="relative z-10 flex min-h-[1.75rem] shrink-0 justify-center gap-px border-t border-zinc-200 bg-zinc-50 py-0.5 dark:border-zinc-600 dark:bg-zinc-800/90"
+          className={`relative z-10 flex min-h-[1.75rem] shrink-0 justify-center gap-px border-t py-0.5 ${
+            stars > 0
+              ? "border-amber-200/90 bg-amber-50 dark:border-amber-800/60 dark:bg-amber-950/45"
+              : "border-zinc-200 bg-zinc-100 dark:border-zinc-600 dark:bg-zinc-800/90"
+          }`}
           role="group"
-          aria-label={`Rating for ${name}`}
+          aria-label={
+            stars > 0 ? `Rated ${stars} of 5, ${name}` : `Not rated, ${name}`
+          }
         >
           {[1, 2, 3, 4, 5].map((n) => (
             <button
@@ -158,13 +174,13 @@ function FilmstripThumb({
               onClick={onStarClick(n)}
               aria-label={`Rate ${n} star${n === 1 ? "" : "s"}`}
               aria-pressed={stars === n}
-              className={`min-w-0 flex-1 rounded px-0 py-1 text-[11px] leading-none transition-colors ${
+              className={`min-w-0 flex-1 rounded px-0 py-1 text-[12px] leading-none transition-colors ${
                 n <= stars
-                  ? "text-amber-500 hover:text-amber-400"
-                  : "text-zinc-300 hover:text-zinc-400 dark:text-zinc-600 dark:hover:text-zinc-500"
+                  ? "text-amber-500 hover:text-amber-400 dark:text-amber-400 dark:hover:text-amber-300"
+                  : "text-zinc-400 hover:text-zinc-500 dark:text-zinc-500 dark:hover:text-zinc-400"
               }`}
             >
-              ★
+              {n <= stars ? "★" : "☆"}
             </button>
           ))}
         </div>
