@@ -53,6 +53,9 @@ describe("FileList", () => {
       if (cmd === "ensure_thumbnail") {
         return "/cache/a.jpg";
       }
+      if (cmd === "ensure_preview") {
+        return "/cache/preview.jpg";
+      }
       if (cmd === "get_ratings") {
         return [];
       }
@@ -98,6 +101,14 @@ describe("FileList", () => {
           ).toBe("/tmp/a.jpg");
           return "/cache/a.jpg";
         }
+        if (cmd === "ensure_preview") {
+          expect(
+            args && typeof args === "object" && "path" in args
+              ? (args as { path: string }).path
+              : undefined,
+          ).toBe("/tmp/a.jpg");
+          return "/cache/preview.jpg";
+        }
         if (cmd === "get_ratings") {
           return [];
         }
@@ -109,6 +120,11 @@ describe("FileList", () => {
 
     await waitFor(() => {
       expect(tauri.invoke).toHaveBeenCalledWith("ensure_thumbnail", {
+        path: "/tmp/a.jpg",
+      });
+    });
+    await waitFor(() => {
+      expect(tauri.invoke).toHaveBeenCalledWith("ensure_preview", {
         path: "/tmp/a.jpg",
       });
     });
@@ -157,6 +173,9 @@ describe("FileList", () => {
           ).toBe("/tmp/a.jpg");
           throw new Error("decode failed");
         }
+        if (cmd === "ensure_preview") {
+          throw new Error("preview decode failed");
+        }
         if (cmd === "get_ratings") {
           return [];
         }
@@ -193,6 +212,9 @@ describe("FileList", () => {
       if (cmd === "ensure_thumbnail") {
         return "/cache/a.jpg";
       }
+      if (cmd === "ensure_preview") {
+        return "/cache/preview.jpg";
+      }
       if (cmd === "set_rating") {
         return;
       }
@@ -203,8 +225,10 @@ describe("FileList", () => {
 
     await waitFor(() => {
       expect(tauri.invoke).toHaveBeenCalledWith("get_ratings", {
-        rootPath: "/tmp",
-        paths: ["/tmp/a.jpg"],
+        args: {
+          rootPath: "/tmp",
+          paths: ["/tmp/a.jpg"],
+        },
       });
     });
 
@@ -212,10 +236,214 @@ describe("FileList", () => {
 
     await waitFor(() => {
       expect(tauri.invoke).toHaveBeenCalledWith("set_rating", {
-        rootPath: "/tmp",
-        path: "/tmp/a.jpg",
-        stars: 5,
+        args: {
+          rootPath: "/tmp",
+          path: "/tmp/a.jpg",
+          stars: 5,
+        },
       });
     });
+  });
+
+  it("keyboard digit calls set_rating and preventDefault when handled", async () => {
+    vi.mocked(tauri.invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "list_directory") {
+        return [{ name: "a.jpg", path: "/tmp/a.jpg", isDirectory: false }];
+      }
+      if (cmd === "get_ratings") {
+        return [];
+      }
+      if (cmd === "ensure_thumbnail") {
+        return "/cache/a.jpg";
+      }
+      if (cmd === "ensure_preview") {
+        return "/cache/preview.jpg";
+      }
+      if (cmd === "set_rating") {
+        return;
+      }
+      throw new Error(`unexpected invoke: ${cmd}`);
+    });
+
+    render(<FileList folderPath="/tmp" libraryRoot="/tmp" />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /select a\.jpg/i }),
+      ).toBeInTheDocument();
+    });
+
+    const ev = new KeyboardEvent("keydown", {
+      code: "Digit4",
+      bubbles: true,
+      cancelable: true,
+    });
+    const preventSpy = vi.spyOn(ev, "preventDefault");
+    window.dispatchEvent(ev);
+
+    await waitFor(() => {
+      expect(tauri.invoke).toHaveBeenCalledWith("set_rating", {
+        args: {
+          rootPath: "/tmp",
+          path: "/tmp/a.jpg",
+          stars: 4,
+        },
+      });
+    });
+    expect(preventSpy).toHaveBeenCalled();
+  });
+
+  it("does not handle keyboard shortcuts when an input is focused", async () => {
+    vi.mocked(tauri.invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "list_directory") {
+        return [{ name: "a.jpg", path: "/tmp/a.jpg", isDirectory: false }];
+      }
+      if (cmd === "get_ratings") {
+        return [];
+      }
+      if (cmd === "ensure_thumbnail") {
+        return "/cache/a.jpg";
+      }
+      if (cmd === "ensure_preview") {
+        return "/cache/preview.jpg";
+      }
+      if (cmd === "set_rating") {
+        return;
+      }
+      throw new Error(`unexpected invoke: ${cmd}`);
+    });
+
+    render(<FileList folderPath="/tmp" libraryRoot="/tmp" />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /select a\.jpg/i }),
+      ).toBeInTheDocument();
+    });
+
+    const input = document.createElement("input");
+    document.body.appendChild(input);
+    input.focus();
+
+    const ev = new KeyboardEvent("keydown", {
+      code: "Digit3",
+      bubbles: true,
+      cancelable: true,
+    });
+    const preventSpy = vi.spyOn(ev, "preventDefault");
+    window.dispatchEvent(ev);
+
+    expect(preventSpy).not.toHaveBeenCalled();
+    const setCalls = vi.mocked(tauri.invoke).mock.calls.filter((c) => c[0] === "set_rating");
+    expect(setCalls).toHaveLength(0);
+    input.remove();
+  });
+
+  it("keeps selection when set_rating fails after keyboard rating", async () => {
+    vi.mocked(tauri.invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "list_directory") {
+        return [
+          { name: "a.jpg", path: "/tmp/a.jpg", isDirectory: false },
+          { name: "b.jpg", path: "/tmp/b.jpg", isDirectory: false },
+        ];
+      }
+      if (cmd === "get_ratings") {
+        return [];
+      }
+      if (cmd === "ensure_thumbnail") {
+        return "/cache/thumb.jpg";
+      }
+      if (cmd === "ensure_preview") {
+        return "/cache/preview.jpg";
+      }
+      if (cmd === "set_rating") {
+        throw new Error("disk full");
+      }
+      throw new Error(`unexpected invoke: ${cmd}`);
+    });
+
+    render(<FileList folderPath="/tmp" libraryRoot="/tmp" />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /select a\.jpg/i }),
+      ).toBeInTheDocument();
+    });
+
+    const ev = new KeyboardEvent("keydown", {
+      code: "Digit2",
+      bubbles: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(ev);
+
+    await waitFor(() => {
+      expect(tauri.invoke).toHaveBeenCalledWith("set_rating", {
+        args: {
+          rootPath: "/tmp",
+          path: "/tmp/a.jpg",
+          stars: 2,
+        },
+      });
+    });
+
+    expect(
+      screen.getByRole("button", { name: /select a\.jpg/i }),
+    ).toHaveAttribute("aria-current", "true");
+  });
+
+  it("does not advance selection on last image after successful keyboard rating", async () => {
+    vi.mocked(tauri.invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "list_directory") {
+        return [
+          { name: "a.jpg", path: "/tmp/a.jpg", isDirectory: false },
+          { name: "b.jpg", path: "/tmp/b.jpg", isDirectory: false },
+        ];
+      }
+      if (cmd === "get_ratings") {
+        return [];
+      }
+      if (cmd === "ensure_thumbnail") {
+        return "/cache/thumb.jpg";
+      }
+      if (cmd === "ensure_preview") {
+        return "/cache/preview.jpg";
+      }
+      if (cmd === "set_rating") {
+        return;
+      }
+      throw new Error(`unexpected invoke: ${cmd}`);
+    });
+
+    render(<FileList folderPath="/tmp" libraryRoot="/tmp" />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /select b\.jpg/i }),
+      ).toBeInTheDocument();
+    });
+
+    await userEvent.click(screen.getByRole("button", { name: /select b\.jpg/i }));
+
+    const ev = new KeyboardEvent("keydown", {
+      code: "Digit5",
+      bubbles: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(ev);
+
+    await waitFor(() => {
+      expect(tauri.invoke).toHaveBeenCalledWith("set_rating", {
+        args: {
+          rootPath: "/tmp",
+          path: "/tmp/b.jpg",
+          stars: 5,
+        },
+      });
+    });
+
+    expect(
+      screen.getByRole("button", { name: /select b\.jpg/i }),
+    ).toHaveAttribute("aria-current", "true");
   });
 });
