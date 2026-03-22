@@ -46,6 +46,7 @@ rayon = "1.10"
 dashmap = "6"
 kamadak-exif = "0.6"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+base64 = "0.22"
 
 [dev-dependencies]
 tempfile = "3"

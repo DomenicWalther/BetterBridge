@@ -2,6 +2,7 @@ mod thumbnail;
 mod thumbnail_cache_index;
 mod ratings;
 
+use base64::Engine;
 use chrono::{NaiveDate, NaiveTime, TimeZone, Utc};
 use exif::{DateTime as ExifDateTime, In, Reader as ExifReader, Tag, Value};
 use ratings::{get_flags, get_ratings, is_image_filename, set_flag, set_rating, RatingsState};
@@ -76,26 +77,54 @@ fn list_directory(path: String) -> Result<Vec<FsEntry>, String> {
     Ok(entries)
 }
 
-/// Returns the absolute path to a JPEG thumbnail under `~/.betterbridge/thumbnails/`.
+/// Above this on-disk JPEG size, [`ensure_preview`] returns a filesystem path so IPC stays bounded;
+/// the webview uses `convertFileSrc` (asset protocol) and pays a second JPEG decode (~2.7MB base64 per 2MB file).
+const PREVIEW_DATA_URL_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Reads a cached JPEG and returns `data:image/jpeg;base64,...`, or the cache path string when
+/// `max_bytes` is set and the file is larger (skip base64 for IPC).
+fn jpeg_cache_to_data_url_or_path(
+    cache_path: &Path,
+    max_bytes_for_data_url: Option<u64>,
+) -> Result<String, String> {
+    let meta = fs::metadata(cache_path).map_err(|e| e.to_string())?;
+    if let Some(max) = max_bytes_for_data_url {
+        if meta.len() > max {
+            return Ok(cache_path.to_string_lossy().into_owned());
+        }
+    }
+    let bytes = fs::read(cache_path).map_err(|e| e.to_string())?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(format!("data:image/jpeg;base64,{}", b64))
+}
+
+/// Returns a `data:image/jpeg;base64,...` URL for the disk-cached thumbnail (Rust already decoded once).
 #[tauri::command]
 async fn ensure_thumbnail(path: String) -> Result<String, String> {
     let (tx, rx) = oneshot::channel();
     rayon::spawn(move || {
-        let result = thumbnail::ensure_thumbnail_sync(&path);
+        let result = thumbnail::ensure_thumbnail_sync(&path).and_then(|cache_path| {
+            jpeg_cache_to_data_url_or_path(Path::new(&cache_path), None)
+        });
         let _ = tx.send(result);
     });
-    rx.await.map_err(|_| "Thumbnail task channel closed".to_string())?
+    rx.await.map_err(|_| "channel closed".to_string())?
 }
 
-/// Bounded ~1920px preview JPEG for the main viewer (avoids decoding full originals in the webview).
+/// Bounded ~1920px preview JPEG for the main viewer. Returns a data URL when small enough, else the cache path.
 #[tauri::command]
 async fn ensure_preview(path: String) -> Result<String, String> {
     let (tx, rx) = oneshot::channel();
     rayon::spawn(move || {
-        let result = thumbnail::ensure_preview_sync(&path);
+        let result = thumbnail::ensure_preview_sync(&path).and_then(|cache_path| {
+            jpeg_cache_to_data_url_or_path(
+                Path::new(&cache_path),
+                Some(PREVIEW_DATA_URL_MAX_BYTES),
+            )
+        });
         let _ = tx.send(result);
     });
-    rx.await.map_err(|_| "Preview task channel closed".to_string())?
+    rx.await.map_err(|_| "channel closed".to_string())?
 }
 
 /// Temporary: thumbnail pipeline diagnostics for a single file (SOI scan, embed decode, cache hit).

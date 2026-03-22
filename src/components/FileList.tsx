@@ -10,6 +10,10 @@ import {
   type MouseEvent,
 } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+
+/** `ensure_thumbnail` / `ensure_preview` return a data URL or a raw cache path (large previews); only paths need `convertFileSrc`. */
+const mediaUrlFromInvokeResult = (s: string) =>
+  s.startsWith("data:") ? s : convertFileSrc(s);
 import { isImageFilename } from "../lib/isImageFilename";
 import {
   resetMediaFolderThumbProgress,
@@ -110,7 +114,7 @@ async function drainWithConcurrency(
  */
 async function ensurePreviewForMain(path: string): Promise<string> {
   const cached = await invoke<string>("ensure_preview", { path });
-  return convertFileSrc(cached);
+  return mediaUrlFromInvokeResult(cached);
 }
 
 const FilmstripThumb = memo(function FilmstripThumb({
@@ -908,10 +912,10 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
         let thumbUrl: string | null =
           thumbMapRef.current.get(primaryPathForSingle) ?? null;
         if (!thumbUrl) {
-          const cachedPath = await invoke<string>("ensure_thumbnail", {
+          const dataOrPath = await invoke<string>("ensure_thumbnail", {
             path: primaryPathForSingle,
           });
-          thumbUrl = convertFileSrc(cachedPath);
+          thumbUrl = mediaUrlFromInvokeResult(dataOrPath);
         }
 
         const tImg = performance.now();
@@ -1034,7 +1038,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
             invoke<string>("ensure_thumbnail", { path }),
           );
           if (cancelled) return;
-          const url = convertFileSrc(cached);
+          const url = mediaUrlFromInvokeResult(cached);
           registerThumb(path, url);
         } catch {
           if (!cancelled) {
