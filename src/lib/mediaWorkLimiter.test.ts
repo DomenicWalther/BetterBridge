@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  THUMBNAIL_MAX_CONCURRENT,
   withBackgroundPreviewConcurrency,
   withSelectedPreviewConcurrency,
   withThumbnailConcurrency,
@@ -10,7 +11,7 @@ describe("mediaWorkLimiter", () => {
     const order: string[] = [];
     const releaseFns: Array<() => void> = [];
 
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < THUMBNAIL_MAX_CONCURRENT; i++) {
       const p = new Promise<void>((resolve) => {
         releaseFns.push(resolve);
       });
@@ -38,7 +39,7 @@ describe("mediaWorkLimiter", () => {
 
     expect(order.indexOf("selected-full")).toBeLessThan(order.indexOf("thumb-extra"));
 
-    for (let i = 1; i < 12; i++) {
+    for (let i = 1; i < THUMBNAIL_MAX_CONCURRENT; i++) {
       releaseFns[i]();
     }
     await Promise.resolve();
@@ -48,7 +49,7 @@ describe("mediaWorkLimiter", () => {
     const order: string[] = [];
     const releaseFns: Array<() => void> = [];
 
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < THUMBNAIL_MAX_CONCURRENT; i++) {
       const p = new Promise<void>((resolve) => {
         releaseFns.push(resolve);
       });
@@ -72,7 +73,7 @@ describe("mediaWorkLimiter", () => {
 
     expect(order.indexOf("thumb-0")).toBeLessThan(order.indexOf("bg-full"));
 
-    for (let i = 1; i < 12; i++) {
+    for (let i = 1; i < THUMBNAIL_MAX_CONCURRENT; i++) {
       releaseFns[i]();
     }
     await Promise.resolve();

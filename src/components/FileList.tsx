@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type MouseEvent,
@@ -14,10 +15,14 @@ import {
   setMediaFolderThumbProgress,
 } from "../lib/mediaFolderThumbProgress";
 import {
+  BACKGROUND_PREVIEW_MAX_CONCURRENT,
+  SELECTED_PREVIEW_CAP_COLD,
   withBackgroundPreviewConcurrency,
   withSelectedPreviewConcurrency,
 } from "../lib/previewLimiter";
-import { withThumbnailConcurrency } from "../lib/thumbnailLimiter";
+import { sortPathsByThumbPriority } from "../lib/thumbPriorityOrder";
+import { THUMBNAIL_MAX_CONCURRENT, withThumbnailConcurrency } from "../lib/thumbnailLimiter";
+import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { useNavigationHeat } from "../lib/useNavigationHeat";
 import {
   useFilmstripKeyboard,
@@ -27,13 +32,8 @@ import type { FsEntry } from "../types";
 
 type RatingRow = { path: string; stars: number };
 
-/** Low-res `ensure_thumbnail` for the selection (shared IPC pool; full-res selection beats background prefetch). */
-async function ensureThumbnailForPreview(path: string): Promise<string> {
-  const cached = await withThumbnailConcurrency(() =>
-    invoke<string>("ensure_thumbnail", { path }),
-  );
-  return convertFileSrc(cached);
-}
+/** Settled selection before loading bounded preview (~1920px) so rapid arrow keys skip decode work. */
+const SETTLE_PREVIEW_MS = 400;
 
 /**
  * Invokes `ensure_preview` only — callers must wrap with `withSelectedPreviewConcurrency`
@@ -54,6 +54,7 @@ const FilmstripThumb = memo(function FilmstripThumb({
   onThumbReady,
   onPrefetchPreview,
   prefetchedUrl,
+  thumbFailed = false,
 }: {
   path: string;
   name: string;
@@ -66,6 +67,7 @@ const FilmstripThumb = memo(function FilmstripThumb({
   /** Warm full-res decode on hover (stable; memo-friendly). */
   onPrefetchPreview?: (path: string) => void;
   prefetchedUrl?: string | null;
+  thumbFailed?: boolean;
 }) {
   const containerRef = useRef<HTMLLIElement>(null);
   const handleSelect = useCallback(() => {
@@ -83,28 +85,16 @@ const FilmstripThumb = memo(function FilmstripThumb({
   }, [path]);
 
   useEffect(() => {
+    if (thumbFailed) {
+      setSrc(null);
+      setLoadError(true);
+      return;
+    }
     if (prefetchedUrl) {
       setSrc(prefetchedUrl);
       setLoadError(false);
-      return;
     }
-    let cancelled = false;
-    void (async () => {
-      try {
-        const cached = await withThumbnailConcurrency(() =>
-          invoke<string>("ensure_thumbnail", { path }),
-        );
-        if (!cancelled) {
-          setSrc(convertFileSrc(cached));
-        }
-      } catch {
-        if (!cancelled) setLoadError(true);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [path, prefetchedUrl]);
+  }, [path, prefetchedUrl, thumbFailed]);
 
   useEffect(() => {
     if (src && onThumbReady) {
@@ -224,6 +214,8 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
   const [error, setError] = useState<string | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [thumbByPath, setThumbByPath] = useState<Record<string, string>>({});
+  /** Paths where `ensure_thumbnail` failed — counts toward “thumb phase done”. */
+  const [thumbFailedByPath, setThumbFailedByPath] = useState<Record<string, true>>({});
   /** Full-res viewer URLs per path (bounded ~1920px Rust JPEG). */
   const [previewUrlByPath, setPreviewUrlByPath] = useState<Record<string, string>>({});
   /** Last resort: load original via asset protocol when bounded preview fails (rare). */
@@ -249,6 +241,10 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
   const isHotRef = useRef(isHot);
   isHotRef.current = isHot;
 
+  /** Thumb wave order follows selection but must not restart the worker on each arrow key. */
+  const selectedPathForThumbPriorityRef = useRef(selectedPath);
+  selectedPathForThumbPriorityRef.current = selectedPath;
+
   const registerThumb = useCallback((path: string, url: string) => {
     setThumbByPath((prev) => (prev[path] === url ? prev : { ...prev, [path]: url }));
   }, []);
@@ -256,11 +252,16 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
   const thumbRef = useRef(thumbByPath);
   thumbRef.current = thumbByPath;
 
+  const thumbFailedRef = useRef(thumbFailedByPath);
+  thumbFailedRef.current = thumbFailedByPath;
+
   const previewUrlRef = useRef(previewUrlByPath);
   previewUrlRef.current = previewUrlByPath;
 
   /** Avoid stacking duplicate `ensure_preview` calls for the same path (e.g. hover churn). */
   const prefetchingPreviewRef = useRef<Set<string>>(new Set());
+
+  const thumbPhaseCompleteRef = useRef(false);
 
   const handleHideOtherFilesList = useCallback(() => {
     setOtherFilesListHidden(true);
@@ -271,6 +272,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
   }, []);
 
   const prefetchPreviewIfNeeded = useCallback((path: string) => {
+    if (!thumbPhaseCompleteRef.current) return;
     if (isHotRef.current) return;
     if (previewUrlRef.current[path]) return;
     if (prefetchingPreviewRef.current.has(path)) return;
@@ -282,8 +284,9 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     }
     void (async () => {
       try {
-        const url = await withBackgroundPreviewConcurrency(4, () =>
-          ensurePreviewForMain(path),
+        const url = await withBackgroundPreviewConcurrency(
+          BACKGROUND_PREVIEW_MAX_CONCURRENT,
+          () => ensurePreviewForMain(path),
         );
         if (folderPathRef.current !== folderSnapshot) return;
         setPreviewUrlByPath((prev) =>
@@ -304,6 +307,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
       setError(null);
       setSelectedPath(null);
       setThumbByPath({});
+      setThumbFailedByPath({});
       setPreviewUrlByPath({});
       setFullFallbackPath(null);
       setRatingByPath({});
@@ -316,6 +320,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     setEntries(null);
     setError(null);
     setThumbByPath({});
+    setThumbFailedByPath({});
     setPreviewUrlByPath({});
     setFullFallbackPath(null);
     setRatingByPath({});
@@ -344,6 +349,24 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
   const images = files.filter((f) => isImageFilename(f.name));
   const other = files.filter((f) => !isImageFilename(f.name));
 
+  const imagePaths = useMemo(() => {
+    if (!entries) return [];
+    return entries
+      .filter((e) => !e.isDirectory)
+      .filter((f) => isImageFilename(f.name))
+      .map((i) => i.path);
+  }, [entries]);
+
+  const thumbPhaseComplete =
+    images.length > 0 &&
+    images.every(
+      (i) => Boolean(thumbByPath[i.path]) || Boolean(thumbFailedByPath[i.path]),
+    );
+
+  thumbPhaseCompleteRef.current = thumbPhaseComplete;
+
+  const debouncedSelectedPath = useDebouncedValue(selectedPath, SETTLE_PREVIEW_MS);
+
   useEffect(() => {
     if (!folderPath || entries === null) {
       resetMediaFolderThumbProgress();
@@ -352,9 +375,11 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     const imgs = entries
       .filter((e) => !e.isDirectory)
       .filter((f) => isImageFilename(f.name));
-    const ready = imgs.filter((i) => thumbByPath[i.path]).length;
+    const ready = imgs.filter(
+      (i) => thumbByPath[i.path] || thumbFailedByPath[i.path],
+    ).length;
     setMediaFolderThumbProgress({ total: imgs.length, ready });
-  }, [folderPath, entries, thumbByPath]);
+  }, [folderPath, entries, thumbByPath, thumbFailedByPath]);
 
   useEffect(() => {
     if (!libraryRoot || entries === null) {
@@ -459,55 +484,49 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     });
   }, [entries]);
 
-  /** After listing completes, warm thumbnails for the whole folder in the background. */
+  /** Center-out waves of `ensure_thumbnail` until every image has a thumb or failure. */
   useEffect(() => {
-    if (entries === null || isHot) return;
-    const imgs = entries
-      .filter((e) => !e.isDirectory)
-      .filter((f) => isImageFilename(f.name));
-    if (imgs.length === 0) return;
+    if (!folderPath || entries === null || imagePaths.length === 0) return;
     let cancelled = false;
-    void Promise.all(
-      imgs.map((f) =>
-        withThumbnailConcurrency(async () => {
-          if (cancelled) return;
-          if (thumbRef.current[f.path]) return;
-          try {
-            const cached = await invoke<string>("ensure_thumbnail", {
-              path: f.path,
-            });
+    const run = async () => {
+      while (!cancelled) {
+        const pending = imagePaths.filter(
+          (p) => !thumbRef.current[p] && !thumbFailedRef.current[p],
+        );
+        if (pending.length === 0) return;
+        const ordered = sortPathsByThumbPriority(
+          pending,
+          selectedPathForThumbPriorityRef.current,
+        );
+        const wave = ordered.slice(0, THUMBNAIL_MAX_CONCURRENT);
+        await Promise.all(
+          wave.map(async (path) => {
             if (cancelled) return;
-            registerThumb(f.path, convertFileSrc(cached));
-          } catch {
-            /* skip failed files */
-          }
-        }),
-      ),
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [entries, registerThumb, isHot]);
-
-  /** Low-res thumb for the selection as soon as the limiter allows (after any ahead-of-queue selected full-res). */
-  useEffect(() => {
-    if (!selectedPath) return;
-    if (thumbRef.current[selectedPath]) return;
-    let cancelled = false;
-    const path = selectedPath;
-    void (async () => {
-      try {
-        const url = await ensureThumbnailForPreview(path);
-        if (cancelled) return;
-        registerThumb(path, url);
-      } catch {
-        /* no thumbnail — preview falls back below */
+            try {
+              const cached = await withThumbnailConcurrency(() =>
+                invoke<string>("ensure_thumbnail", { path }),
+              );
+              if (cancelled) return;
+              const url = convertFileSrc(cached);
+              registerThumb(path, url);
+              thumbRef.current = { ...thumbRef.current, [path]: url };
+            } catch {
+              if (!cancelled) {
+                setThumbFailedByPath((prev) =>
+                  prev[path] ? prev : { ...prev, [path]: true },
+                );
+                thumbFailedRef.current = { ...thumbFailedRef.current, [path]: true };
+              }
+            }
+          }),
+        );
       }
-    })();
+    };
+    void run();
     return () => {
       cancelled = true;
     };
-  }, [selectedPath, registerThumb]);
+  }, [folderPath, entries, imagePaths, registerThumb]);
 
   /** Before paint so the sharp preview never shows the previous image at full opacity. */
   useLayoutEffect(() => {
@@ -515,18 +534,20 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     setFullFallbackPath(null);
   }, [selectedPath]);
 
-  /** Main viewer: full-res bounded decode for the selection (highest IPC priority). */
+  /** Bounded preview (~1920px) for the settled selection only (debounced). */
   useEffect(() => {
-    if (!selectedPath) return;
-    if (previewUrlRef.current[selectedPath]) return;
+    if (!debouncedSelectedPath) return;
+    if (debouncedSelectedPath !== selectedPath) return;
+    if (previewUrlRef.current[debouncedSelectedPath]) return;
     const folderSnapshot = folderPathRef.current;
     if (!folderSnapshot) return;
     let cancelled = false;
-    const path = selectedPath;
+    const path = debouncedSelectedPath;
     void (async () => {
       try {
-        const url = await withSelectedPreviewConcurrency(isHot ? 1 : 4, () =>
-          ensurePreviewForMain(path),
+        const url = await withSelectedPreviewConcurrency(
+          isHot ? 1 : SELECTED_PREVIEW_CAP_COLD,
+          () => ensurePreviewForMain(path),
         );
         if (cancelled) return;
         if (folderPathRef.current !== folderSnapshot) return;
@@ -542,18 +563,19 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     return () => {
       cancelled = true;
     };
-  }, [selectedPath, isHot, folderPath]);
+  }, [debouncedSelectedPath, selectedPath, isHot, folderPath]);
 
-  /** Background full-res prefetch for every image when cold (lowest IPC priority vs selection + low-res). */
+  /** Background bounded preview for the rest of the folder — only after all thumbs finished or failed. */
   useEffect(() => {
     if (entries === null || isHot) return;
+    if (!thumbPhaseComplete) return;
     const imgs = entries
       .filter((e) => !e.isDirectory)
       .filter((f) => isImageFilename(f.name));
     for (const f of imgs) {
       prefetchPreviewIfNeeded(f.path);
     }
-  }, [entries, isHot, prefetchPreviewIfNeeded]);
+  }, [entries, isHot, prefetchPreviewIfNeeded, thumbPhaseComplete]);
 
   keyboardSnapshotRef.current = {
     folderPath,
@@ -701,6 +723,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
                   onThumbReady={registerThumb}
                   onPrefetchPreview={prefetchPreviewIfNeeded}
                   prefetchedUrl={thumbByPath[f.path] ?? null}
+                  thumbFailed={Boolean(thumbFailedByPath[f.path])}
                 />
               ))}
             </ul>

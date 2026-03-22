@@ -4,7 +4,9 @@
  */
 
 export {
+  BACKGROUND_PREVIEW_MAX_CONCURRENT,
   getPreviewConcurrencySnapshot,
+  SELECTED_PREVIEW_CAP_COLD,
   subscribePreviewConcurrency,
   withBackgroundPreviewConcurrency,
   withSelectedPreviewConcurrency,

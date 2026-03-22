@@ -1,13 +1,40 @@
 /**
- * Single global pool for `ensure_preview` and `ensure_thumbnail` IPC (max concurrent = 12).
+g * Single global pool for `ensure_preview` and `ensure_thumbnail` IPC.
+ * Concurrency scales with logical CPU count so large folders use the machine fully;
+ * capped to limit peak RAM from parallel RAW / preview decode.
  *
  * Priority when competing (user-facing terms):
- * 1. Full-res for the current image (`ensure_preview` for selection) — highest
- * 2. Low-res everywhere (`ensure_thumbnail` for filmstrip / underlay) — fast browsing
- * 3. Full-res prefetch for other files (`ensure_preview` background) — lowest
+ * 1. Bounded preview for the settled selection (`ensure_preview` ~1920px) — highest
+ * 2. Low-res filmstrip (`ensure_thumbnail` ~512px) — second
+ * 3. Background bounded previews for the rest of the folder — lowest
+ *
+ * Thumbs never defer just because a selected preview is *queued* (that used to starve the strip).
  */
 
-export const THUMBNAIL_MAX_CONCURRENT = 12;
+const logicalCpus =
+  typeof navigator !== "undefined" &&
+  typeof navigator.hardwareConcurrency === "number" &&
+  navigator.hardwareConcurrency > 0
+    ? navigator.hardwareConcurrency
+    : 8
+
+/** Concurrent decode/IPC jobs sharing one pool (thumbnails + previews). */
+export const THUMBNAIL_MAX_CONCURRENT = Math.min(
+  128,
+  Math.max(16, logicalCpus * 2),
+)
+
+/** Background full-res prefetch jobs allowed at once (within the shared pool). */
+export const BACKGROUND_PREVIEW_MAX_CONCURRENT = Math.min(
+  32,
+  Math.max(8, Math.floor(THUMBNAIL_MAX_CONCURRENT / 2)),
+)
+
+/** Selected-image full-res cap when not in rapid-navigation (hot) mode. */
+export const SELECTED_PREVIEW_CAP_COLD = Math.min(
+  8,
+  Math.max(4, Math.floor(THUMBNAIL_MAX_CONCURRENT / 8)),
+)
 
 type PreviewWaiter = {
   cap: number;
@@ -30,12 +57,6 @@ const globalActive = (): number =>
 
 const notify = (): void => {
   for (const l of listeners) l();
-};
-
-const canStartSelectedPreviewHead = (): boolean => {
-  if (selectedPreviewQueue.length === 0) return false;
-  const w = selectedPreviewQueue[0];
-  return selectedPreviewRunning < w.cap;
 };
 
 const drain = (): void => {
@@ -123,7 +144,7 @@ export const subscribeThumbnailConcurrency = (cb: () => void): (() => void) => {
   return () => listeners.delete(cb);
 };
 
-/** Full-res `ensure_preview` for the currently selected image — runs before thumbs and background prefetch. */
+/** Bounded `ensure_preview` (~1920px) for the settled selection — runs before thumbs and background prefetch. */
 export async function withSelectedPreviewConcurrency<T>(
   maxConcurrent: number,
   fn: () => Promise<T>,
@@ -150,17 +171,12 @@ export async function withSelectedPreviewConcurrency<T>(
   }
 }
 
-/** Low-res `ensure_thumbnail` — after selected full-res, before background full-res prefetch. */
+/** Low-res `ensure_thumbnail` — after selected preview, before background preview prefetch. */
 export async function withThumbnailConcurrency<T>(
   fn: () => Promise<T>,
 ): Promise<T> {
   await new Promise<void>((resolve) => {
     if (globalActive() >= THUMBNAIL_MAX_CONCURRENT) {
-      thumbWaitQueue.push(resolve);
-      notify();
-      return;
-    }
-    if (canStartSelectedPreviewHead()) {
       thumbWaitQueue.push(resolve);
       notify();
       return;
@@ -179,7 +195,7 @@ export async function withThumbnailConcurrency<T>(
   }
 }
 
-/** Full-res `ensure_preview` for non-selected prefetch — lowest priority. */
+/** Bounded `ensure_preview` for non-selected prefetch — lowest priority. */
 export async function withBackgroundPreviewConcurrency<T>(
   maxConcurrent: number,
   fn: () => Promise<T>,
@@ -188,11 +204,6 @@ export async function withBackgroundPreviewConcurrency<T>(
 
   await new Promise<void>((resolve) => {
     if (globalActive() >= THUMBNAIL_MAX_CONCURRENT) {
-      backgroundPreviewQueue.push({ cap, resolve });
-      notify();
-      return;
-    }
-    if (canStartSelectedPreviewHead()) {
       backgroundPreviewQueue.push({ cap, resolve });
       notify();
       return;
