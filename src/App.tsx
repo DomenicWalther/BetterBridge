@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { FolderTree } from "./components/FolderTree";
 import { FileList } from "./components/FileList";
+import { MediaWorkStatusBar } from "./components/MediaWorkStatusBar";
 import { LibrarySwitcher } from "./components/LibrarySwitcher";
 import { pushMru, recentRootsBelowCurrent } from "./lib/mruPaths";
 import {
@@ -130,6 +131,7 @@ function App() {
           />
         </main>
       </div>
+      <MediaWorkStatusBar />
     </div>
   );
 }
