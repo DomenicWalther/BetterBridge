@@ -1,5 +1,9 @@
-import { useEffect, useRef, type MutableRefObject } from "react";
-import type { FsEntry } from "../types";
+import { useEffect, useRef, type MutableRefObject } from "react"
+import type { FsEntry } from "../types"
+import {
+  parseGridArrowDirection,
+  type GridArrowDirection,
+} from "./filmstripSelection"
 import {
   hasBlockingModifiers,
   isEditableFocused,
@@ -7,21 +11,30 @@ import {
   parseArrowStep,
   parseRatingKey,
   resolveToggleRating,
-} from "./filmstripKeyboard";
+} from "./filmstripKeyboard"
 
 /** OS-like repeat: delay before repeat starts, then interval between steps. */
-const ARROW_REPEAT_INITIAL_DELAY_MS = 300;
-const ARROW_REPEAT_INTERVAL_MS = 55;
+const ARROW_REPEAT_INITIAL_DELAY_MS = 300
+const ARROW_REPEAT_INTERVAL_MS = 55
 
 export type FilmstripKeyboardSnapshot = {
-  folderPath: string | null;
-  entries: FsEntry[] | null;
-  libraryRoot: string | null;
-  imagePaths: string[];
-  selectedPath: string | null;
+  folderPath: string | null
+  entries: FsEntry[] | null
+  libraryRoot: string | null
+  imagePaths: string[]
+  /** Primary path for single-select navigation; when multi-select, the active tile path. */
+  selectedPath: string | null
   /** Live ratings map; read `.current.get(path)` in handlers (never copy into Records). */
-  ratingMapRef: MutableRefObject<Map<string, number>>;
-};
+  ratingMapRef: MutableRefObject<Map<string, number>>
+}
+
+/** Comparison grid: navigation, collapse, batch rating (wired from FileList). */
+export type FilmstripKeyboardActions = {
+  isMulti: () => boolean
+  onNavigateGrid: (direction: GridArrowDirection) => void
+  onCollapseMulti: () => void
+  onApplyGridRating: (stars: number) => void
+}
 
 function shortcutsInactive(s: FilmstripKeyboardSnapshot): boolean {
   return (
@@ -30,137 +43,200 @@ function shortcutsInactive(s: FilmstripKeyboardSnapshot): boolean {
     s.folderPath === null ||
     s.imagePaths.length === 0 ||
     s.selectedPath === null
-  );
+  )
 }
 
 /**
- * Global filmstrip shortcuts: digits 0–5 (and numpad; 0 clears), arrows for prev/next image.
- * See docs/superpowers/specs/2026-03-22-rating-keyboard-shortcuts-design.md
+ * Global filmstrip shortcuts: digits 0–5 (and numpad; 0 clears), arrows for prev/next image,
+ * or comparison grid navigation when multi-select.
  */
 export function useFilmstripKeyboard(options: {
-  snapshotRef: MutableRefObject<FilmstripKeyboardSnapshot>;
-  applyRating: (path: string, stars: number) => Promise<boolean>;
-  setSelectedPath: (path: string | null) => void;
+  snapshotRef: MutableRefObject<FilmstripKeyboardSnapshot>
+  actionsRef: MutableRefObject<FilmstripKeyboardActions | null>
+  applyRating: (path: string, stars: number) => Promise<boolean>
+  setSelectedPath: (path: string | null) => void
 }): void {
-  const { snapshotRef, applyRating, setSelectedPath } = options;
-  const applyRatingRef = useRef(applyRating);
-  applyRatingRef.current = applyRating;
-  const setSelectedPathRef = useRef(setSelectedPath);
-  setSelectedPathRef.current = setSelectedPath;
+  const { snapshotRef, actionsRef, applyRating, setSelectedPath } = options
+  const applyRatingRef = useRef(applyRating)
+  applyRatingRef.current = applyRating
+  const setSelectedPathRef = useRef(setSelectedPath)
+  setSelectedPathRef.current = setSelectedPath
 
   const navigationRepeatRef = useRef<{
-    delayTimeout: ReturnType<typeof setTimeout> | null;
-    interval: ReturnType<typeof setInterval> | null;
-  }>({ delayTimeout: null, interval: null });
+    delayTimeout: ReturnType<typeof setTimeout> | null
+    interval: ReturnType<typeof setInterval> | null
+  }>({ delayTimeout: null, interval: null })
   /** Arrow `code` values currently held (non-repeat keydowns only). */
-  const arrowsHeldRef = useRef<Set<string>>(new Set());
-  const lastArrowStepRef = useRef<-1 | 1 | null>(null);
+  const arrowsHeldRef = useRef<Set<string>>(new Set())
+  const lastArrowStepRef = useRef<-1 | 1 | null>(null)
+  const lastGridDirectionRef = useRef<GridArrowDirection | null>(null)
 
   useEffect(() => {
     const clearNavigationRepeat = () => {
-      const r = navigationRepeatRef.current;
-      if (r.delayTimeout !== null) clearTimeout(r.delayTimeout);
-      if (r.interval !== null) clearInterval(r.interval);
-      navigationRepeatRef.current = { delayTimeout: null, interval: null };
-    };
+      const r = navigationRepeatRef.current
+      if (r.delayTimeout !== null) clearTimeout(r.delayTimeout)
+      if (r.interval !== null) clearInterval(r.interval)
+      navigationRepeatRef.current = { delayTimeout: null, interval: null }
+    }
 
     const clearArrowRepeatState = () => {
-      lastArrowStepRef.current = null;
-      clearNavigationRepeat();
-    };
+      lastArrowStepRef.current = null
+      lastGridDirectionRef.current = null
+      clearNavigationRepeat()
+    }
 
-    const scheduleArrowRepeat = () => {
-      clearNavigationRepeat();
-      const step = lastArrowStepRef.current;
-      if (step === null) return;
+    const scheduleFilmstripArrowRepeat = () => {
+      clearNavigationRepeat()
+      const step = lastArrowStepRef.current
+      if (step === null) return
       navigationRepeatRef.current.delayTimeout = setTimeout(() => {
-        navigationRepeatRef.current.delayTimeout = null;
+        navigationRepeatRef.current.delayTimeout = null
         navigationRepeatRef.current.interval = setInterval(() => {
-          const snap = snapshotRef.current;
-          if (shortcutsInactive(snap)) return;
-          const st = lastArrowStepRef.current;
-          if (st === null) return;
+          const snap = snapshotRef.current
+          if (shortcutsInactive(snap)) return
+          const st = lastArrowStepRef.current
+          if (st === null) return
           const nextPath = nextSelectablePath(
             snap.imagePaths,
             snap.selectedPath,
             st,
-          );
-          if (nextPath) setSelectedPathRef.current(nextPath);
-        }, ARROW_REPEAT_INTERVAL_MS);
-      }, ARROW_REPEAT_INITIAL_DELAY_MS);
-    };
+          )
+          if (nextPath) setSelectedPathRef.current(nextPath)
+        }, ARROW_REPEAT_INTERVAL_MS)
+      }, ARROW_REPEAT_INITIAL_DELAY_MS)
+    }
+
+    const scheduleGridArrowRepeat = () => {
+      clearNavigationRepeat()
+      const dir = lastGridDirectionRef.current
+      if (dir === null) return
+      navigationRepeatRef.current.delayTimeout = setTimeout(() => {
+        navigationRepeatRef.current.delayTimeout = null
+        navigationRepeatRef.current.interval = setInterval(() => {
+          const snap = snapshotRef.current
+          if (shortcutsInactive(snap)) return
+          const actions = actionsRef.current
+          if (!actions?.isMulti()) return
+          const d = lastGridDirectionRef.current
+          if (d === null) return
+          actions.onNavigateGrid(d)
+        }, ARROW_REPEAT_INTERVAL_MS)
+      }, ARROW_REPEAT_INITIAL_DELAY_MS)
+    }
 
     const onKeyDown = (e: KeyboardEvent) => {
-      const step = parseArrowStep(e);
+      const gridDir = parseGridArrowDirection(e.code)
+      if (gridDir !== null) {
+        const s = snapshotRef.current
+        const actions = actionsRef.current
+        if (actions?.isMulti()) {
+          if (e.repeat) {
+            e.preventDefault()
+            return
+          }
+          if (shortcutsInactive(s)) return
+          if (isEditableFocused(document.activeElement)) return
+          if (hasBlockingModifiers(e)) return
+
+          e.preventDefault()
+          arrowsHeldRef.current.add(e.code)
+          lastGridDirectionRef.current = gridDir
+          lastArrowStepRef.current = null
+          actions.onNavigateGrid(gridDir)
+          scheduleGridArrowRepeat()
+          return
+        }
+      }
+
+      const step = parseArrowStep(e)
       if (step !== null) {
         if (e.repeat) {
-          e.preventDefault();
-          return;
+          e.preventDefault()
+          return
         }
-        const s = snapshotRef.current;
-        if (shortcutsInactive(s)) return;
-        if (isEditableFocused(document.activeElement)) return;
-        if (hasBlockingModifiers(e)) return;
+        const s = snapshotRef.current
+        if (shortcutsInactive(s)) return
+        if (isEditableFocused(document.activeElement)) return
+        if (hasBlockingModifiers(e)) return
 
-        const next = nextSelectablePath(s.imagePaths, s.selectedPath, step);
-        if (!next) return;
+        const next = nextSelectablePath(s.imagePaths, s.selectedPath, step)
+        if (!next) return
 
-        e.preventDefault();
-        arrowsHeldRef.current.add(e.code);
-        lastArrowStepRef.current = step;
-        setSelectedPathRef.current(next);
-        scheduleArrowRepeat();
-        return;
+        e.preventDefault()
+        arrowsHeldRef.current.add(e.code)
+        lastArrowStepRef.current = step
+        lastGridDirectionRef.current = null
+        setSelectedPathRef.current(next)
+        scheduleFilmstripArrowRepeat()
+        return
       }
 
-      const s = snapshotRef.current;
-      if (shortcutsInactive(s)) return;
-      if (isEditableFocused(document.activeElement)) return;
-      if (hasBlockingModifiers(e)) return;
+      const s = snapshotRef.current
+      if (shortcutsInactive(s)) return
+      if (isEditableFocused(document.activeElement)) return
+      if (hasBlockingModifiers(e)) return
 
-      const keyRating = parseRatingKey(e);
-      if (keyRating === null) return;
+      if (e.code === "Escape") {
+        const actions = actionsRef.current
+        if (actions?.isMulti()) {
+          e.preventDefault()
+          actions.onCollapseMulti()
+        }
+        return
+      }
 
-      const path = s.selectedPath;
-      if (!path) return;
+      const actions = actionsRef.current
+      const keyRating = parseRatingKey(e)
+      if (keyRating !== null && actions?.isMulti()) {
+        e.preventDefault()
+        actions.onApplyGridRating(keyRating)
+        return
+      }
 
-      const current = s.ratingMapRef.current.get(path) ?? 0;
+      if (keyRating === null) return
+
+      const path = s.selectedPath
+      if (!path) return
+
+      const current = s.ratingMapRef.current.get(path) ?? 0
       const stars =
-        keyRating === 0 ? 0 : resolveToggleRating(current, keyRating);
-      e.preventDefault();
+        keyRating === 0 ? 0 : resolveToggleRating(current, keyRating)
+      e.preventDefault()
 
       void (async () => {
-        const ok = await applyRatingRef.current(path, stars);
+        const ok = await applyRatingRef.current(path, stars)
         if (ok && stars >= 1 && stars <= 5) {
-          const snap = snapshotRef.current;
-          const next = nextSelectablePath(snap.imagePaths, path, 1);
-          if (next) setSelectedPathRef.current(next);
+          const snap = snapshotRef.current
+          const next = nextSelectablePath(snap.imagePaths, path, 1)
+          if (next) setSelectedPathRef.current(next)
         }
-      })();
-    };
+      })()
+    }
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (parseArrowStep(e) === null) return;
-      arrowsHeldRef.current.delete(e.code);
+      const isArrow =
+        parseArrowStep(e) !== null || parseGridArrowDirection(e.code) !== null
+      if (!isArrow) return
+      arrowsHeldRef.current.delete(e.code)
       if (arrowsHeldRef.current.size === 0) {
-        clearArrowRepeatState();
+        clearArrowRepeatState()
       }
-    };
+    }
 
     const onBlur = () => {
-      arrowsHeldRef.current.clear();
-      clearArrowRepeatState();
-    };
+      arrowsHeldRef.current.clear()
+      clearArrowRepeatState()
+    }
 
-    window.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("keyup", onKeyUp, true);
-    window.addEventListener("blur", onBlur);
+    window.addEventListener("keydown", onKeyDown, true)
+    window.addEventListener("keyup", onKeyUp, true)
+    window.addEventListener("blur", onBlur)
     return () => {
-      arrowsHeldRef.current.clear();
-      clearArrowRepeatState();
-      window.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("keyup", onKeyUp, true);
-      window.removeEventListener("blur", onBlur);
-    };
-  }, [snapshotRef]);
+      arrowsHeldRef.current.clear()
+      clearArrowRepeatState()
+      window.removeEventListener("keydown", onKeyDown, true)
+      window.removeEventListener("keyup", onKeyUp, true)
+      window.removeEventListener("blur", onBlur)
+    }
+  }, [snapshotRef, actionsRef])
 }

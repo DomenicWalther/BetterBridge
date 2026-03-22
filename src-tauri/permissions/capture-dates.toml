@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-capture-dates"
+description = "Read EXIF DateTimeOriginal for capture-date sorting."
+commands.allow = ["get_capture_dates"]
