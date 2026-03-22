@@ -1,4 +1,5 @@
 mod thumbnail;
+mod thumbnail_cache_index;
 mod ratings;
 
 use ratings::{get_ratings, set_rating, RatingsState};

@@ -2,6 +2,11 @@
 //!
 //! Override the cache directory with `BETTERBRIDGE_THUMBNAIL_CACHE` (absolute path). Used by tests
 //! and optional tooling; production default remains under the user home directory.
+//!
+//! LRU eviction keeps total cached JPEG size bounded. Override the cap with
+//! `BETTERBRIDGE_THUMBNAIL_CACHE_MAX_BYTES` (decimal bytes); default is 10 GiB (base 1024).
+
+use crate::thumbnail_cache_index;
 
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits, RgbImage};
@@ -10,6 +15,7 @@ use std::panic::AssertUnwindSafe;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 use turbojpeg::{
     read_header as tj_read_header, Decompressor, Image as TjImage, PixelFormat, ScalingFactor,
@@ -25,6 +31,20 @@ const PREVIEW_MAX: u32 = 1920;
 const THUMB_CACHE_ALG: &str = "exif_orient_v2_tj_order";
 
 const PREVIEW_CACHE_ALG: &str = "preview_1920_exif_v2_tj_order";
+
+/// Serializes SQLite index updates + eviction with concurrent `spawn_blocking` thumbnail jobs.
+static THUMBNAIL_CACHE_BOOKKEEPING: Mutex<()> = Mutex::new(());
+
+fn cache_bookkeeping<F>(root: &Path, f: F) -> Result<(), String>
+where
+    F: FnOnce(&rusqlite::Connection) -> Result<(), String>,
+{
+    let _guard = THUMBNAIL_CACHE_BOOKKEEPING
+        .lock()
+        .map_err(|_| "Thumbnail cache lock poisoned".to_string())?;
+    let conn = thumbnail_cache_index::open_index(root)?;
+    f(&conn)
+}
 
 fn cache_root() -> Result<PathBuf, String> {
     if let Ok(raw) = std::env::var("BETTERBRIDGE_THUMBNAIL_CACHE") {
@@ -280,8 +300,17 @@ fn ensure_thumbnail_sync_impl(source_path: &str) -> Result<String, String> {
     let dest = root.join(format!("{key}.jpg"));
 
     if dest.is_file() {
+        cache_bookkeeping(&root, |conn| {
+            thumbnail_cache_index::touch_resident(conn, &root, &dest)?;
+            thumbnail_cache_index::evict_until_within_cap(conn, &root, thumbnail_cache_index::max_cache_bytes())?;
+            Ok(())
+        })?;
         return Ok(dest.to_string_lossy().into_owned());
     }
+
+    cache_bookkeeping(&root, |conn| {
+        thumbnail_cache_index::delete_row_if_file_missing(conn, &root, &dest)
+    })?;
 
     let img = load_source_image(source);
     let thumb = resize_thumbnail(img);
@@ -291,6 +320,12 @@ fn ensure_thumbnail_sync_impl(source_path: &str) -> Result<String, String> {
         .save_with_format(&tmp, image::ImageFormat::Jpeg)
         .map_err(|e| format!("Failed to write thumbnail: {e}"))?;
     fs::rename(&tmp, &dest).map_err(|e| format!("Failed to finalize thumbnail: {e}"))?;
+
+    cache_bookkeeping(&root, |conn| {
+        thumbnail_cache_index::upsert_resident(conn, &root, &dest)?;
+        thumbnail_cache_index::evict_until_within_cap(conn, &root, thumbnail_cache_index::max_cache_bytes())?;
+        Ok(())
+    })?;
 
     Ok(dest.to_string_lossy().into_owned())
 }
@@ -306,8 +341,17 @@ fn ensure_preview_sync_impl(source_path: &str) -> Result<String, String> {
     let dest = root.join(format!("{key}_pvw.jpg"));
 
     if dest.is_file() {
+        cache_bookkeeping(&root, |conn| {
+            thumbnail_cache_index::touch_resident(conn, &root, &dest)?;
+            thumbnail_cache_index::evict_until_within_cap(conn, &root, thumbnail_cache_index::max_cache_bytes())?;
+            Ok(())
+        })?;
         return Ok(dest.to_string_lossy().into_owned());
     }
+
+    cache_bookkeeping(&root, |conn| {
+        thumbnail_cache_index::delete_row_if_file_missing(conn, &root, &dest)
+    })?;
 
     let img = load_source_image_preview(source);
     let preview = resize_to_max_edge(img, PREVIEW_MAX);
@@ -317,6 +361,12 @@ fn ensure_preview_sync_impl(source_path: &str) -> Result<String, String> {
         .save_with_format(&tmp, image::ImageFormat::Jpeg)
         .map_err(|e| format!("Failed to write preview: {e}"))?;
     fs::rename(&tmp, &dest).map_err(|e| format!("Failed to finalize preview: {e}"))?;
+
+    cache_bookkeeping(&root, |conn| {
+        thumbnail_cache_index::upsert_resident(conn, &root, &dest)?;
+        thumbnail_cache_index::evict_until_within_cap(conn, &root, thumbnail_cache_index::max_cache_bytes())?;
+        Ok(())
+    })?;
 
     Ok(dest.to_string_lossy().into_owned())
 }
@@ -449,5 +499,43 @@ mod tests {
         let path = dir.path().join("blob.bin");
         fs::write(&path, &blob).unwrap();
         assert!(try_embedded_jpeg(&path).is_some());
+    }
+
+    /// Many distinct sources with a tiny cap: on-disk JPEG total must stay within the budget.
+    #[test]
+    fn ensure_many_thumbnails_respects_max_cache_byte_cap() {
+        let _guard = CACHE_ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_root = tmp.path().join("bounded");
+        std::env::set_var(
+            "BETTERBRIDGE_THUMBNAIL_CACHE",
+            cache_root.to_string_lossy().as_ref(),
+        );
+        std::env::set_var("BETTERBRIDGE_THUMBNAIL_CACHE_MAX_BYTES", "12000");
+        let _unset_max = UnsetEnvVar("BETTERBRIDGE_THUMBNAIL_CACHE_MAX_BYTES");
+        let _unset_cache = UnsetEnvVar("BETTERBRIDGE_THUMBNAIL_CACHE");
+
+        let dir = tempfile::tempdir().unwrap();
+        let cap: u64 = 12000;
+        for i in 0..24u32 {
+            let png_path = dir.path().join(format!("img_{i}.png"));
+            let img = RgbImage::from_pixel(80, 80, Rgb([(i % 255) as u8, 10, 20]));
+            img.save_with_format(&png_path, image::ImageFormat::Png).unwrap();
+            let p = png_path.to_string_lossy().to_string();
+            let cached = ensure_thumbnail_sync(&p).unwrap();
+            assert!(Path::new(&cached).is_file());
+        }
+
+        let mut sum: u64 = 0;
+        for e in fs::read_dir(&cache_root).unwrap().flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("jpg")).unwrap_or(false) {
+                sum += fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            }
+        }
+        assert!(
+            sum <= cap,
+            "sum of *.jpg bytes {sum} should not exceed cap {cap}"
+        );
     }
 }
