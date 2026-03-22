@@ -5,6 +5,7 @@ import {
   nextSelectablePath,
   parseArrowStep,
   parseRatingKey,
+  resolveSelectionWhenFilteredOut,
   resolveToggleRating,
 } from "./filmstripKeyboard";
 
@@ -36,6 +37,19 @@ describe("filmstripKeyboard", () => {
     expect(nextSelectablePath(paths, "/c", 1)).toBeNull();
     expect(nextSelectablePath(paths, "/a", 1)).toBe("/b");
     expect(nextSelectablePath(paths, "/b", -1)).toBe("/a");
+  });
+
+  it("resolveSelectionWhenFilteredOut prefers next in old order, else previous", () => {
+    const oldV = ["/a", "/b", "/c", "/d"];
+    expect(
+      resolveSelectionWhenFilteredOut(oldV, ["/a", "/c", "/d"], "/b"),
+    ).toBe("/c");
+    expect(
+      resolveSelectionWhenFilteredOut(oldV, ["/a", "/b", "/c"], "/d"),
+    ).toBe("/c");
+    expect(
+      resolveSelectionWhenFilteredOut(oldV, ["/b", "/c", "/d"], "/a"),
+    ).toBe("/b");
   });
 
   it("hasBlockingModifiers", () => {

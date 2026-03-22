@@ -32,6 +32,7 @@ import {
   rangeSelectPaths,
   togglePathInOrder,
 } from "../lib/filmstripSelection";
+import { resolveSelectionWhenFilteredOut } from "../lib/filmstripKeyboard";
 import {
   useFilmstripKeyboard,
   type FilmstripKeyboardActions,
@@ -322,6 +323,8 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     selectedPath: null,
     ratingMapRef,
   });
+  /** Previous filtered view order — used to pick successor when selection drops out of the filter. */
+  const prevViewPathsForSelectionRef = useRef<string[]>([]);
   /** Sharp preview layer finished decoding (on top of filmstrip thumb underlay). */
   const [sharpPreviewReady, setSharpPreviewReady] = useState(false);
   const [otherFilesListHidden, setOtherFilesListHidden] = useState(false);
@@ -964,19 +967,32 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     });
   }, [entries]);
 
+  useEffect(() => {
+    prevViewPathsForSelectionRef.current = [];
+  }, [folderPath]);
+
   /** Drop hidden-by-filter paths; ensure at least one visible selection. */
   useEffect(() => {
     if (viewPaths.length === 0) {
       setSelectedPaths([]);
       setActivePath(null);
+      prevViewPathsForSelectionRef.current = [];
       return;
     }
+    const oldView = prevViewPathsForSelectionRef.current;
     setSelectedPaths((prev) => {
       const vis = prev.filter((p) => viewPaths.includes(p));
-      if (vis.length === 0) return [viewPaths[0]!];
-      if (vis.length === prev.length) return prev;
-      return vis;
+      if (vis.length > 0) {
+        if (vis.length === prev.length) return prev;
+        return vis;
+      }
+      if (prev.length === 0) return [viewPaths[0]!];
+      const primary = prev[0]!;
+      const next = resolveSelectionWhenFilteredOut(oldView, viewPaths, primary);
+      if (next) return [next];
+      return [viewPaths[0]!];
     });
+    prevViewPathsForSelectionRef.current = viewPaths;
   }, [viewPathsKey]);
 
   useEffect(() => {

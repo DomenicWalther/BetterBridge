@@ -65,3 +65,27 @@ export function nextSelectablePath(
   if (nextIndex < 0 || nextIndex >= imagePaths.length) return null;
   return imagePaths[nextIndex] ?? null;
 }
+
+/**
+ * When the focused path is no longer in the filtered view (e.g. rating no longer
+ * matches), pick the next path in the **previous** view order — same as “advance
+ * after triage” — not the first item in the new list.
+ */
+export function resolveSelectionWhenFilteredOut(
+  oldViewPaths: string[],
+  newViewPaths: string[],
+  primaryHiddenPath: string,
+): string | null {
+  if (newViewPaths.length === 0) return null;
+  const oldIdx = oldViewPaths.indexOf(primaryHiddenPath);
+  if (oldIdx < 0) return newViewPaths[0] ?? null;
+  for (let j = oldIdx + 1; j < oldViewPaths.length; j++) {
+    const p = oldViewPaths[j];
+    if (newViewPaths.includes(p)) return p;
+  }
+  for (let j = oldIdx - 1; j >= 0; j--) {
+    const p = oldViewPaths[j];
+    if (newViewPaths.includes(p)) return p;
+  }
+  return newViewPaths[0] ?? null;
+}
