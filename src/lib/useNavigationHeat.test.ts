@@ -87,11 +87,12 @@ describe("useNavigationHeat", () => {
   it("clears hot when selection becomes null", () => {
     vi.useFakeTimers();
 
-    const { result, rerender } = renderHook(
-      ({ path }: { path: string | null }) =>
-        useNavigationHeat(path, { idleMs: 300 }),
-      { initialProps: { path: "/a" } },
-    );
+    const { result, rerender } = renderHook<
+      boolean,
+      { path: string | null }
+    >(({ path }) => useNavigationHeat(path, { idleMs: 300 }), {
+      initialProps: { path: "/a" },
+    });
 
     act(() => {
       rerender({ path: "/b" });
