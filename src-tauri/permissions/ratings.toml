@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-ratings"
+description = "Read and write per-library star ratings in the local SQLite store."
+commands.allow = ["get_ratings", "set_rating"]

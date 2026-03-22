@@ -102,12 +102,12 @@ impl Default for RatingsState {
 }
 
 impl RatingsState {
-    fn with_conn<T>(
+    /// Uses an already-canonical root path (avoids a second `canonicalize` per invoke).
+    fn with_conn_at_root<T>(
         &self,
-        root_path: &str,
+        root_canon: &Path,
         f: impl FnOnce(&mut Connection) -> Result<T, String>,
     ) -> Result<T, String> {
-        let root_canon = canonical_root(root_path)?;
         let root_key = root_canon.to_string_lossy().to_string();
         let mut guard = self
             .inner
@@ -118,7 +118,7 @@ impl RatingsState {
             None => true,
         };
         if need_new {
-            *guard = Some((root_key, open_or_create_db(&root_canon)?));
+            *guard = Some((root_key, open_or_create_db(root_canon)?));
         }
         let (_, conn) = guard
             .as_mut()
@@ -178,7 +178,7 @@ pub fn get_ratings_inner(state: &RatingsState, args: GetRatingsArgs) -> Result<V
     rel_paths.sort();
     rel_paths.dedup();
 
-    state.with_conn(&args.root_path, |conn| {
+    state.with_conn_at_root(&root_canon, |conn| {
         if rel_paths.is_empty() {
             return Ok(vec![]);
         }
@@ -225,7 +225,7 @@ pub fn set_rating_inner(state: &RatingsState, args: SetRatingArgs) -> Result<(),
     }
     let rel = rel_path_from_root(&root_canon, &file)?;
 
-    state.with_conn(&args.root_path, |conn| {
+    state.with_conn_at_root(&root_canon, |conn| {
         if args.stars == 0 {
             conn.execute("DELETE FROM ratings WHERE rel_path = ?1", [&rel])
                 .map_err(|e| e.to_string())?;
