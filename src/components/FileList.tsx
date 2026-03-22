@@ -25,10 +25,19 @@ import { withThumbnailConcurrency } from "../lib/thumbnailLimiter";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { useNavigationHeat } from "../lib/useNavigationHeat";
 import {
+  capGridPaths,
+  gridDimensions,
+  navigateGridIndex,
+  rangeSelectPaths,
+  togglePathInOrder,
+} from "../lib/filmstripSelection";
+import {
   useFilmstripKeyboard,
+  type FilmstripKeyboardActions,
   type FilmstripKeyboardSnapshot,
 } from "../lib/useFilmstripKeyboard";
 import type { FsEntry } from "../types";
+import { PreviewGrid } from "./PreviewGrid";
 
 type RatingRow = { path: string; stars: number };
 
@@ -95,6 +104,7 @@ const FilmstripThumb = memo(function FilmstripThumb({
   path,
   name,
   selected,
+  isActive = true,
   stars,
   onSelectPath,
   onRateStar,
@@ -106,9 +116,11 @@ const FilmstripThumb = memo(function FilmstripThumb({
   path: string;
   name: string;
   selected: boolean;
+  /** When multi-select, only the active tile is strongly highlighted. */
+  isActive?: boolean;
   stars: number;
   /** Stable callback; receives this row’s `path` (memo-friendly). */
-  onSelectPath: (path: string) => void;
+  onSelectPath: (path: string, e: MouseEvent) => void;
   onRateStar: (path: string, stars: number) => void;
   onThumbReady?: (path: string, url: string) => void;
   /** Warm full-res decode on hover (stable; memo-friendly). */
@@ -117,9 +129,12 @@ const FilmstripThumb = memo(function FilmstripThumb({
   thumbFailed?: boolean;
 }) {
   const containerRef = useRef<HTMLLIElement>(null);
-  const handleSelect = useCallback(() => {
-    onSelectPath(path);
-  }, [path, onSelectPath]);
+  const handleSelect = useCallback(
+    (e: MouseEvent) => {
+      onSelectPath(path, e);
+    },
+    [path, onSelectPath],
+  );
   const handlePointerEnter = useCallback(() => {
     onPrefetchPreview?.(path);
   }, [path, onPrefetchPreview]);
@@ -150,11 +165,11 @@ const FilmstripThumb = memo(function FilmstripThumb({
   }, [src, path, onThumbReady]);
 
   useLayoutEffect(() => {
-    if (!selected) return;
+    if (!selected || !isActive) return;
     const el = containerRef.current;
     if (!el || typeof el.scrollIntoView !== "function") return;
     el.scrollIntoView({ block: "nearest", inline: "center", behavior: "auto" });
-  }, [selected, path]);
+  }, [selected, isActive, path]);
 
   const onStarClick = (n: number) => (e: MouseEvent) => {
     e.stopPropagation();
@@ -174,7 +189,9 @@ const FilmstripThumb = memo(function FilmstripThumb({
       <div
         className={`flex w-[6.5rem] flex-col overflow-hidden rounded-md border-2 bg-white text-left shadow-sm transition-[border-color,box-shadow] dark:bg-zinc-900 ${
           selected
-            ? "border-blue-600 ring-2 ring-blue-500/40 dark:border-blue-500"
+            ? isActive
+              ? "border-blue-600 ring-2 ring-blue-500/40 dark:border-blue-500"
+              : "border-blue-400/90 ring-1 ring-blue-400/30 dark:border-blue-400/70"
             : stars > 0
               ? "border-amber-400/80 dark:border-amber-600/70"
               : "border-zinc-300 hover:border-zinc-400 dark:border-zinc-600 dark:hover:border-zinc-500"
@@ -259,7 +276,9 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
 
   const [entries, setEntries] = useState<FsEntry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
+  const [activePath, setActivePath] = useState<string | null>(null);
+  const selectionAnchorIndexRef = useRef(0);
   const thumbMapRef = useRef(new Map<string, string>());
   const [thumbVersion, setThumbVersion] = useState(0);
   /** Paths where `ensure_thumbnail` failed — counts toward “thumb phase done”. */
@@ -286,13 +305,20 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
   const [sharpPreviewReady, setSharpPreviewReady] = useState(false);
   const [otherFilesListHidden, setOtherFilesListHidden] = useState(false);
 
-  const isHot = useNavigationHeat(selectedPath);
+  const primaryPathForSingle =
+    selectedPaths.length === 1 ? selectedPaths[0] : null;
+  const navigationHeatPath =
+    selectedPaths.length >= 2
+      ? activePath
+      : primaryPathForSingle ?? null;
+
+  const isHot = useNavigationHeat(navigationHeatPath);
   const isHotRef = useRef(isHot);
   isHotRef.current = isHot;
 
   /** Thumb priority order follows selection but must not restart the worker on each arrow key. */
-  const selectedPathForThumbPriorityRef = useRef(selectedPath);
-  selectedPathForThumbPriorityRef.current = selectedPath;
+  const selectedPathForThumbPriorityRef = useRef(navigationHeatPath);
+  selectedPathForThumbPriorityRef.current = navigationHeatPath;
 
   const registerThumb = useCallback((path: string, url: string) => {
     const map = thumbMapRef.current;
@@ -348,7 +374,8 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
       resetMediaFolderThumbProgress();
       setEntries(null);
       setError(null);
-      setSelectedPath(null);
+      setSelectedPaths([]);
+      setActivePath(null);
       thumbMapRef.current.clear();
       thumbFailedMapRef.current.clear();
       previewUrlMapRef.current.clear();
@@ -419,7 +446,20 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
 
   thumbPhaseCompleteRef.current = thumbPhaseComplete;
 
-  const debouncedSelectedPath = useDebouncedValue(selectedPath, SETTLE_PREVIEW_MS);
+  const debouncedSelectedPath = useDebouncedValue(
+    primaryPathForSingle,
+    SETTLE_PREVIEW_MS,
+  );
+
+  const gridPaths = useMemo(
+    () => capGridPaths(selectedPaths, 10),
+    [selectedPaths],
+  );
+
+  const keyboardPrimaryPath =
+    selectedPaths.length >= 2
+      ? activePath ?? gridPaths[0] ?? null
+      : primaryPathForSingle ?? null;
 
   useEffect(() => {
     if (!folderPath || entries === null) {
@@ -509,6 +549,65 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     [libraryRoot],
   );
 
+  const applyRatingGrid = useCallback(
+    async (paths: string[], stars: number): Promise<boolean> => {
+      if (!libraryRoot || paths.length === 0) return false;
+      const prevs = new Map(
+        paths.map((p) => [p, ratingMapRef.current.get(p) ?? 0] as const),
+      );
+      for (const p of paths) pendingRatingWritesRef.current.add(p);
+      for (const p of paths) ratingMapRef.current.set(p, stars);
+      setRatingVersion((v) => v + 1);
+      let anyFail = false;
+      for (const imagePath of paths) {
+        try {
+          await invoke("set_rating", {
+            args: {
+              rootPath: libraryRoot,
+              path: imagePath,
+              stars,
+            },
+          });
+        } catch (e) {
+          console.error(e);
+          const prev = prevs.get(imagePath) ?? 0;
+          ratingMapRef.current.set(imagePath, prev);
+          anyFail = true;
+        } finally {
+          pendingRatingWritesRef.current.delete(imagePath);
+        }
+      }
+      if (anyFail) setRatingVersion((v) => v + 1);
+      return !anyFail;
+    },
+    [libraryRoot],
+  );
+
+  const keyboardActionsRef = useRef<FilmstripKeyboardActions | null>(null);
+  keyboardActionsRef.current = {
+    isMulti: () => selectedPaths.length >= 2,
+    onNavigateGrid: (direction) => {
+      const grid = capGridPaths(selectedPaths, 10);
+      if (grid.length === 0) return;
+      const { columns } = gridDimensions(grid.length);
+      const ap = activePath;
+      if (!ap) return;
+      const idx = grid.indexOf(ap);
+      if (idx < 0) return;
+      const newIdx = navigateGridIndex(idx, direction, columns, grid.length);
+      setActivePath(grid[newIdx] ?? ap);
+    },
+    onCollapseMulti: () => {
+      if (selectedPaths.length < 2 || !activePath) return;
+      setSelectedPaths([activePath]);
+      const ix = imagePaths.indexOf(activePath);
+      if (ix >= 0) selectionAnchorIndexRef.current = ix;
+    },
+    onApplyGridRating: (stars) => {
+      void applyRatingGrid(capGridPaths(selectedPaths, 10), stars);
+    },
+  };
+
   const handleRateStar = useCallback(
     (imagePath: string, stars: number) => {
       void applyRating(imagePath, stars);
@@ -516,26 +615,53 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     [applyRating],
   );
 
-  const handleSelectFilmstrip = useCallback((path: string) => {
-    setSelectedPath(path);
-  }, []);
+  const handleSelectFilmstrip = useCallback(
+    (path: string, e: MouseEvent) => {
+      const idx = imagePaths.indexOf(path);
+      if (idx < 0) return;
+      if (e.shiftKey) {
+        const anchor = selectionAnchorIndexRef.current;
+        setSelectedPaths(rangeSelectPaths(anchor, idx, imagePaths));
+      } else if (e.metaKey || e.ctrlKey) {
+        setSelectedPaths((prev) => togglePathInOrder(prev, path));
+        selectionAnchorIndexRef.current = idx;
+      } else {
+        setSelectedPaths([path]);
+        selectionAnchorIndexRef.current = idx;
+      }
+    },
+    [imagePaths],
+  );
+
+  const setSelectedPathFromKeyboard = useCallback(
+    (path: string | null) => {
+      if (path === null) {
+        setSelectedPaths([]);
+        return;
+      }
+      setSelectedPaths([path]);
+      const ix = imagePaths.indexOf(path);
+      if (ix >= 0) selectionAnchorIndexRef.current = ix;
+    },
+    [imagePaths],
+  );
 
   const handleDebugSingleFile = useCallback(() => {
-    if (!selectedPath) return;
+    if (!primaryPathForSingle) return;
     void (async () => {
       const tStart = performance.now();
       try {
         const tInvoke = performance.now();
         const result = await invoke<ThumbnailDebugInfo>("debug_single_file", {
-          path: selectedPath,
+          path: primaryPathForSingle,
         });
         const invokeRoundTripMs = performance.now() - tInvoke;
 
         let thumbUrl: string | null =
-          thumbMapRef.current.get(selectedPath) ?? null;
+          thumbMapRef.current.get(primaryPathForSingle) ?? null;
         if (!thumbUrl) {
           const cachedPath = await invoke<string>("ensure_thumbnail", {
-            path: selectedPath,
+            path: primaryPathForSingle,
           });
           thumbUrl = convertFileSrc(cachedPath);
         }
@@ -567,12 +693,13 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
         console.error(e);
       }
     })();
-  }, [selectedPath]);
+  }, [primaryPathForSingle]);
 
   useFilmstripKeyboard({
     snapshotRef: keyboardSnapshotRef,
+    actionsRef: keyboardActionsRef,
     applyRating,
-    setSelectedPath,
+    setSelectedPath: setSelectedPathFromKeyboard,
   });
 
   useEffect(() => {
@@ -581,14 +708,28 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
       .filter((e) => !e.isDirectory)
       .filter((f) => isImageFilename(f.name));
     if (imgs.length === 0) {
-      setSelectedPath(null);
+      setSelectedPaths([]);
+      setActivePath(null);
       return;
     }
-    setSelectedPath((prev) => {
-      if (prev && imgs.some((i) => i.path === prev)) return prev;
-      return imgs[0].path;
+    setSelectedPaths((prev) => {
+      const valid = prev.filter((p) => imgs.some((i) => i.path === p));
+      if (valid.length === 0) return [imgs[0].path];
+      return valid;
     });
   }, [entries]);
+
+  useEffect(() => {
+    const grid = capGridPaths(selectedPaths, 10);
+    if (selectedPaths.length < 2) {
+      setActivePath(null);
+      return;
+    }
+    setActivePath((prev) => {
+      if (prev && grid.includes(prev)) return prev;
+      return grid[0] ?? null;
+    });
+  }, [selectedPaths]);
 
   /** Center-out priority, constant-concurrency drain of `ensure_thumbnail` until every image has a thumb or failure. */
   useEffect(() => {
@@ -640,12 +781,14 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
   useLayoutEffect(() => {
     setSharpPreviewReady(false);
     setFullFallbackPath(null);
-  }, [selectedPath]);
+  }, [primaryPathForSingle]);
 
   /** Bounded preview (~1920px) for the settled selection only (debounced). */
   useEffect(() => {
+    if (selectedPaths.length !== 1) return;
+    const singlePath = selectedPaths[0];
     if (!debouncedSelectedPath) return;
-    if (debouncedSelectedPath !== selectedPath) return;
+    if (debouncedSelectedPath !== singlePath) return;
     if (previewUrlMapRef.current.has(debouncedSelectedPath)) return;
     const folderSnapshot = folderPathRef.current;
     if (!folderSnapshot) return;
@@ -671,7 +814,44 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     return () => {
       cancelled = true;
     };
-  }, [debouncedSelectedPath, selectedPath, isHot, folderPath]);
+  }, [debouncedSelectedPath, selectedPaths, isHot, folderPath]);
+
+  /** Full-res previews for comparison grid (concurrent ensure_preview per tile). */
+  useEffect(() => {
+    if (selectedPaths.length < 2) return;
+    if (gridPaths.length === 0) return;
+    const folderSnapshot = folderPathRef.current;
+    if (!folderSnapshot) return;
+    let cancelled = false;
+    const pathsToLoad = gridPaths.filter(
+      (p) => !previewUrlMapRef.current.has(p),
+    );
+    if (pathsToLoad.length === 0) return;
+    void (async () => {
+      await Promise.all(
+        pathsToLoad.map((path) =>
+          withSelectedPreviewConcurrency(
+            isHot ? 1 : SELECTED_PREVIEW_CAP_COLD,
+            async () => {
+              try {
+                const url = await ensurePreviewForMain(path);
+                if (cancelled) return;
+                if (folderPathRef.current !== folderSnapshot) return;
+                if (previewUrlMapRef.current.has(path)) return;
+                previewUrlMapRef.current.set(path, url);
+              } catch {
+                /* tile shows placeholder */
+              }
+            },
+          ),
+        ),
+      );
+      if (!cancelled) setPreviewUrlVersion((v) => v + 1);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedPaths, gridPaths, folderPath, isHot]);
 
   /** Background bounded preview for the rest of the folder — only after all thumbs finished or failed. */
   useEffect(() => {
@@ -690,27 +870,33 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     entries,
     libraryRoot,
     imagePaths: images.map((i) => i.path),
-    selectedPath,
+    selectedPath: keyboardPrimaryPath,
     ratingMapRef,
   };
 
   void ratingVersion;
   void previewUrlVersion;
 
+  const pathToName = useCallback(
+    (path: string) => images.find((i) => i.path === path)?.name ?? path,
+    [images],
+  );
+
   const selectedImage =
-    selectedPath !== null
-      ? images.find((i) => i.path === selectedPath) ?? null
+    primaryPathForSingle !== null
+      ? images.find((i) => i.path === primaryPathForSingle) ?? null
       : null;
 
   /** Low-res underlay from `ensure_thumbnail`; sharp layer is full-res bounded decode or rare full-file fallback. */
-  const previewThumbUrl = selectedPath
-    ? thumbMapRef.current.get(selectedPath) ?? null
+  const previewThumbUrl = primaryPathForSingle
+    ? thumbMapRef.current.get(primaryPathForSingle) ?? null
     : null;
   const previewSharpUrl =
-    selectedPath && previewUrlMapRef.current.has(selectedPath)
-      ? previewUrlMapRef.current.get(selectedPath)!
-      : selectedPath &&
-          fullFallbackPath === selectedPath &&
+    primaryPathForSingle &&
+    previewUrlMapRef.current.has(primaryPathForSingle)
+      ? previewUrlMapRef.current.get(primaryPathForSingle)!
+      : primaryPathForSingle &&
+          fullFallbackPath === primaryPathForSingle &&
           selectedImage
         ? convertFileSrc(selectedImage.path)
         : null;
@@ -769,7 +955,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
             </button>
           )
         ) : null}
-        {selectedPath ? (
+        {primaryPathForSingle ? (
           <button
             type="button"
             className="rounded border border-amber-400/80 bg-amber-50 px-2 py-0.5 font-mono text-xs text-amber-950 hover:bg-amber-100 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-100 dark:hover:bg-amber-900/60"
@@ -782,8 +968,24 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
       </header>
 
       <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden rounded-lg border border-zinc-200 bg-white shadow-sm dark:border-zinc-700 dark:bg-zinc-900/40">
-        <div className="relative min-h-0 flex-1 overflow-hidden bg-zinc-100 dark:bg-zinc-950">
-          {selectedImage && (previewThumbUrl || previewSharpUrl) ? (
+        <div
+          className="relative min-h-0 flex-1 overflow-hidden bg-zinc-100 dark:bg-zinc-950"
+          role="region"
+          aria-label={
+            selectedPaths.length >= 2
+              ? "Image comparison grid"
+              : "Image preview"
+          }
+        >
+          {selectedPaths.length >= 2 && gridPaths.length > 0 ? (
+            <PreviewGrid
+              paths={gridPaths}
+              pathToName={pathToName}
+              getPreviewUrl={(p) => previewUrlMapRef.current.get(p) ?? null}
+              getStars={(p) => ratingMapRef.current.get(p) ?? 0}
+              activePath={activePath}
+            />
+          ) : selectedImage && (previewThumbUrl || previewSharpUrl) ? (
             <>
               {/*
                 Bounded Rust preview decodes far fewer pixels than the original file.
@@ -839,7 +1041,10 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
                   key={f.path}
                   path={f.path}
                   name={f.name}
-                  selected={f.path === selectedPath}
+                  selected={selectedPaths.includes(f.path)}
+                  isActive={
+                    selectedPaths.length <= 1 ? true : f.path === activePath
+                  }
                   stars={ratingMapRef.current.get(f.path) ?? 0}
                   onSelectPath={handleSelectFilmstrip}
                   onRateStar={handleRateStar}

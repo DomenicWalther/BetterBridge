@@ -22,10 +22,19 @@ describe("useFilmstripKeyboard", () => {
       state.selectedPath = path;
     });
     const applyRating = vi.fn().mockResolvedValue(true);
+    const actionsRef = {
+      current: {
+        isMulti: () => false,
+        onNavigateGrid: vi.fn(),
+        onCollapseMulti: vi.fn(),
+        onApplyGridRating: vi.fn(),
+      },
+    };
 
     renderHook(() =>
       useFilmstripKeyboard({
         snapshotRef,
+        actionsRef,
         applyRating,
         setSelectedPath,
       }),
@@ -61,10 +70,19 @@ describe("useFilmstripKeyboard", () => {
       state.selectedPath = path;
     });
     const applyRating = vi.fn().mockResolvedValue(true);
+    const actionsRef = {
+      current: {
+        isMulti: () => false,
+        onNavigateGrid: vi.fn(),
+        onCollapseMulti: vi.fn(),
+        onApplyGridRating: vi.fn(),
+      },
+    };
 
     renderHook(() =>
       useFilmstripKeyboard({
         snapshotRef,
+        actionsRef,
         applyRating,
         setSelectedPath,
       }),
