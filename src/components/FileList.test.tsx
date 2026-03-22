@@ -9,7 +9,7 @@ vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: vi.fn((path: string) => `asset://localhost${path}`),
 }));
 
-/** Fire as intersecting immediately so ThumbnailCell requests thumbnails in tests. */
+/** IntersectionObserver mock for tests that still install it (no-op; filmstrip loads without viewport gating). */
 class IntersectionObserverMock implements IntersectionObserver {
   readonly root: Element | Document | null = null;
   readonly rootMargin = "";
@@ -27,6 +27,15 @@ class IntersectionObserverMock implements IntersectionObserver {
   }
   unobserve() {}
 }
+
+/** Wait until `ensure_preview` has been scheduled so keyboard listeners + effects have settled. */
+const waitForEnsurePreviewPrefetch = async (minCount: number) => {
+  await waitFor(() => {
+    expect(
+      vi.mocked(tauri.invoke).mock.calls.filter((c) => c[0] === "ensure_preview").length,
+    ).toBeGreaterThanOrEqual(minCount);
+  });
+};
 
 describe("FileList", () => {
   beforeEach(() => {
@@ -311,6 +320,8 @@ describe("FileList", () => {
       ).toBeInTheDocument();
     });
 
+    await waitForEnsurePreviewPrefetch(1);
+
     const ev = new KeyboardEvent("keydown", {
       code: "Digit4",
       bubbles: true,
@@ -358,6 +369,8 @@ describe("FileList", () => {
         screen.getByRole("button", { name: /select a\.jpg/i }),
       ).toBeInTheDocument();
     });
+
+    await waitForEnsurePreviewPrefetch(1);
 
     window.dispatchEvent(
       new KeyboardEvent("keydown", {
@@ -455,6 +468,8 @@ describe("FileList", () => {
       ).toBeInTheDocument();
     });
 
+    await waitForEnsurePreviewPrefetch(2);
+
     const ev = new KeyboardEvent("keydown", {
       code: "Digit2",
       bubbles: true,
@@ -509,6 +524,14 @@ describe("FileList", () => {
     });
 
     await userEvent.click(screen.getByRole("button", { name: /select b\.jpg/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /select b\.jpg/i }),
+      ).toHaveAttribute("aria-current", "true");
+    });
+
+    await waitForEnsurePreviewPrefetch(2);
 
     const ev = new KeyboardEvent("keydown", {
       code: "Digit5",

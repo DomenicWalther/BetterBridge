@@ -9,7 +9,14 @@ import {
 } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { isImageFilename } from "../lib/isImageFilename";
-import { withPreviewConcurrency } from "../lib/previewLimiter";
+import {
+  resetMediaFolderThumbProgress,
+  setMediaFolderThumbProgress,
+} from "../lib/mediaFolderThumbProgress";
+import {
+  withBackgroundPreviewConcurrency,
+  withSelectedPreviewConcurrency,
+} from "../lib/previewLimiter";
 import { withThumbnailConcurrency } from "../lib/thumbnailLimiter";
 import { useNavigationHeat } from "../lib/useNavigationHeat";
 import {
@@ -20,13 +27,18 @@ import type { FsEntry } from "../types";
 
 type RatingRow = { path: string; stars: number };
 
-/** Selection: bypass filmstrip queue so the next thumb resolves ASAP. */
+/** Low-res `ensure_thumbnail` for the selection (shared IPC pool; full-res selection beats background prefetch). */
 async function ensureThumbnailForPreview(path: string): Promise<string> {
-  const cached = await invoke<string>("ensure_thumbnail", { path });
+  const cached = await withThumbnailConcurrency(() =>
+    invoke<string>("ensure_thumbnail", { path }),
+  );
   return convertFileSrc(cached);
 }
 
-/** Main viewer: bounded Rust JPEG (~1920px) — not behind filmstrip concurrency. */
+/**
+ * Invokes `ensure_preview` only — callers must wrap with `withSelectedPreviewConcurrency`
+ * or `withBackgroundPreviewConcurrency` so IPC priority is applied.
+ */
 async function ensurePreviewForMain(path: string): Promise<string> {
   const cached = await invoke<string>("ensure_preview", { path });
   return convertFileSrc(cached);
@@ -51,7 +63,7 @@ const FilmstripThumb = memo(function FilmstripThumb({
   onSelectPath: (path: string) => void;
   onRateStar: (path: string, stars: number) => void;
   onThumbReady?: (path: string, url: string) => void;
-  /** Warm bounded main preview on hover (stable; memo-friendly). */
+  /** Warm full-res decode on hover (stable; memo-friendly). */
   onPrefetchPreview?: (path: string) => void;
   prefetchedUrl?: string | null;
 }) {
@@ -62,36 +74,12 @@ const FilmstripThumb = memo(function FilmstripThumb({
   const handlePointerEnter = useCallback(() => {
     onPrefetchPreview?.(path);
   }, [path, onPrefetchPreview]);
-  const [inView, setInView] = useState(false);
   const [src, setSrc] = useState<string | null>(null);
   const [loadError, setLoadError] = useState(false);
 
   useLayoutEffect(() => {
-    setInView(false);
     setSrc(null);
     setLoadError(false);
-    const el = containerRef.current;
-    if (!el) {
-      setInView(true);
-      return;
-    }
-
-    if (typeof IntersectionObserver === "undefined") {
-      setInView(true);
-      return;
-    }
-
-    const obs = new IntersectionObserver(
-      (entries) => {
-        const e = entries[0];
-        if (e?.isIntersecting) {
-          setInView(true);
-        }
-      },
-      { root: null, rootMargin: "300px", threshold: 0 },
-    );
-    obs.observe(el);
-    return () => obs.disconnect();
   }, [path]);
 
   useEffect(() => {
@@ -100,7 +88,6 @@ const FilmstripThumb = memo(function FilmstripThumb({
       setLoadError(false);
       return;
     }
-    if (!inView) return;
     let cancelled = false;
     void (async () => {
       try {
@@ -117,7 +104,7 @@ const FilmstripThumb = memo(function FilmstripThumb({
     return () => {
       cancelled = true;
     };
-  }, [path, inView, prefetchedUrl]);
+  }, [path, prefetchedUrl]);
 
   useEffect(() => {
     if (src && onThumbReady) {
@@ -230,11 +217,14 @@ interface FileListProps {
 }
 
 export function FileList({ folderPath, libraryRoot }: FileListProps) {
+  const folderPathRef = useRef<string | null>(folderPath);
+  folderPathRef.current = folderPath;
+
   const [entries, setEntries] = useState<FsEntry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [thumbByPath, setThumbByPath] = useState<Record<string, string>>({});
-  /** Bounded main-viewer URLs (Rust ~1920px JPEG); avoids full-res decode in the webview. */
+  /** Full-res viewer URLs per path (bounded ~1920px Rust JPEG). */
   const [previewUrlByPath, setPreviewUrlByPath] = useState<Record<string, string>>({});
   /** Last resort: load original via asset protocol when bounded preview fails (rare). */
   const [fullFallbackPath, setFullFallbackPath] = useState<string | null>(null);
@@ -251,7 +241,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     selectedPath: null,
     ratingByPath: {},
   });
-  /** Sharp preview layer finished decoding (on top of 256px thumb). */
+  /** Sharp preview layer finished decoding (on top of filmstrip thumb underlay). */
   const [sharpPreviewReady, setSharpPreviewReady] = useState(false);
   const [otherFilesListHidden, setOtherFilesListHidden] = useState(false);
 
@@ -285,9 +275,17 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     if (previewUrlRef.current[path]) return;
     if (prefetchingPreviewRef.current.has(path)) return;
     prefetchingPreviewRef.current.add(path);
+    const folderSnapshot = folderPathRef.current;
+    if (!folderSnapshot) {
+      prefetchingPreviewRef.current.delete(path);
+      return;
+    }
     void (async () => {
       try {
-        const url = await ensurePreviewForMain(path);
+        const url = await withBackgroundPreviewConcurrency(4, () =>
+          ensurePreviewForMain(path),
+        );
+        if (folderPathRef.current !== folderSnapshot) return;
         setPreviewUrlByPath((prev) =>
           prev[path] ? prev : { ...prev, [path]: url },
         );
@@ -301,6 +299,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
 
   useEffect(() => {
     if (!folderPath) {
+      resetMediaFolderThumbProgress();
       setEntries(null);
       setError(null);
       setSelectedPath(null);
@@ -309,9 +308,11 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
       setFullFallbackPath(null);
       setRatingByPath({});
       setOtherFilesListHidden(false);
+      prefetchingPreviewRef.current.clear();
       return;
     }
     let cancelled = false;
+    resetMediaFolderThumbProgress();
     setEntries(null);
     setError(null);
     setThumbByPath({});
@@ -319,6 +320,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     setFullFallbackPath(null);
     setRatingByPath({});
     setOtherFilesListHidden(false);
+    prefetchingPreviewRef.current.clear();
     void (async () => {
       try {
         const list = await invoke<FsEntry[]>("list_directory", {
@@ -341,6 +343,18 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
   const files = entries?.filter((e) => !e.isDirectory) ?? [];
   const images = files.filter((f) => isImageFilename(f.name));
   const other = files.filter((f) => !isImageFilename(f.name));
+
+  useEffect(() => {
+    if (!folderPath || entries === null) {
+      resetMediaFolderThumbProgress();
+      return;
+    }
+    const imgs = entries
+      .filter((e) => !e.isDirectory)
+      .filter((f) => isImageFilename(f.name));
+    const ready = imgs.filter((i) => thumbByPath[i.path]).length;
+    setMediaFolderThumbProgress({ total: imgs.length, ready });
+  }, [folderPath, entries, thumbByPath]);
 
   useEffect(() => {
     if (!libraryRoot || entries === null) {
@@ -475,7 +489,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     };
   }, [entries, registerThumb, isHot]);
 
-  /** Resolve selection thumb immediately (not behind filmstrip concurrency). */
+  /** Low-res thumb for the selection as soon as the limiter allows (after any ahead-of-queue selected full-res). */
   useEffect(() => {
     if (!selectedPath) return;
     if (thumbRef.current[selectedPath]) return;
@@ -501,41 +515,45 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     setFullFallbackPath(null);
   }, [selectedPath]);
 
-  /** Main viewer: load bounded preview (priority — not behind filmstrip limiter). */
+  /** Main viewer: full-res bounded decode for the selection (highest IPC priority). */
   useEffect(() => {
     if (!selectedPath) return;
     if (previewUrlRef.current[selectedPath]) return;
+    const folderSnapshot = folderPathRef.current;
+    if (!folderSnapshot) return;
     let cancelled = false;
     const path = selectedPath;
     void (async () => {
       try {
-        const url = await withPreviewConcurrency(isHot ? 1 : 4, () =>
+        const url = await withSelectedPreviewConcurrency(isHot ? 1 : 4, () =>
           ensurePreviewForMain(path),
         );
         if (cancelled) return;
+        if (folderPathRef.current !== folderSnapshot) return;
         setPreviewUrlByPath((prev) =>
           prev[path] === url ? prev : { ...prev, [path]: url },
         );
       } catch {
-        if (!cancelled) setFullFallbackPath(path);
+        if (!cancelled && folderPathRef.current === folderSnapshot) {
+          setFullFallbackPath(path);
+        }
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [selectedPath, isHot]);
+  }, [selectedPath, isHot, folderPath]);
 
-  /** Prefetch previous/next bounded previews for snappier filmstrip navigation. */
+  /** Background full-res prefetch for every image when cold (lowest IPC priority vs selection + low-res). */
   useEffect(() => {
-    if (isHot) return;
-    if (!selectedPath || images.length === 0) return;
-    const i = images.findIndex((f) => f.path === selectedPath);
-    if (i < 0) return;
-    const neighbors = [images[i - 1], images[i + 1]].filter(Boolean);
-    for (const f of neighbors) {
+    if (entries === null || isHot) return;
+    const imgs = entries
+      .filter((e) => !e.isDirectory)
+      .filter((f) => isImageFilename(f.name));
+    for (const f of imgs) {
       prefetchPreviewIfNeeded(f.path);
     }
-  }, [selectedPath, images, prefetchPreviewIfNeeded, isHot]);
+  }, [entries, isHot, prefetchPreviewIfNeeded]);
 
   keyboardSnapshotRef.current = {
     folderPath,
@@ -551,7 +569,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
       ? images.find((i) => i.path === selectedPath) ?? null
       : null;
 
-  /** 256px thumb underlay; sharp layer is bounded Rust preview or rare full-file fallback. */
+  /** Low-res underlay from `ensure_thumbnail`; sharp layer is full-res bounded decode or rare full-file fallback. */
   const previewThumbUrl = selectedPath ? thumbByPath[selectedPath] : null;
   const previewSharpUrl =
     selectedPath && previewUrlByPath[selectedPath]
@@ -624,7 +642,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
             <>
               {/*
                 Bounded Rust preview decodes far fewer pixels than the original file.
-                256px thumb stays on top until sharp preview onLoad (WebKit flash guard).
+                Filmstrip thumb stays on top until sharp preview onLoad (WebKit flash guard).
               */}
               {previewThumbUrl ? (
                 <img
