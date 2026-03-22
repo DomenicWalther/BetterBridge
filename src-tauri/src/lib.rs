@@ -64,6 +64,14 @@ async fn ensure_thumbnail(path: String) -> Result<String, String> {
         .map_err(|e| format!("Thumbnail task failed: {e}"))?
 }
 
+/// Bounded ~1920px preview JPEG for the main viewer (avoids decoding full originals in the webview).
+#[tauri::command]
+async fn ensure_preview(path: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || thumbnail::ensure_preview_sync(&path))
+        .await
+        .map_err(|e| format!("Preview task failed: {e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,10 +122,12 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_store::Builder::default().build())
         .manage(RatingsState::default())
         .invoke_handler(tauri::generate_handler![
             list_directory,
             ensure_thumbnail,
+            ensure_preview,
             get_ratings,
             set_rating
         ])
