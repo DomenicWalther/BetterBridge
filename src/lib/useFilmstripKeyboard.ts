@@ -62,10 +62,10 @@ export function useFilmstripKeyboard(options: {
   const setSelectedPathRef = useRef(setSelectedPath)
   setSelectedPathRef.current = setSelectedPath
 
+  /** Single chained timeout (initial delay + repeat); cleared on keyup so no extra tick runs. */
   const navigationRepeatRef = useRef<{
-    delayTimeout: ReturnType<typeof setTimeout> | null
-    interval: ReturnType<typeof setInterval> | null
-  }>({ delayTimeout: null, interval: null })
+    repeatTimeout: ReturnType<typeof setTimeout> | null
+  }>({ repeatTimeout: null })
   /** Arrow `code` values currently held (non-repeat keydowns only). */
   const arrowsHeldRef = useRef<Set<string>>(new Set())
   const lastArrowStepRef = useRef<-1 | 1 | null>(null)
@@ -74,9 +74,8 @@ export function useFilmstripKeyboard(options: {
   useEffect(() => {
     const clearNavigationRepeat = () => {
       const r = navigationRepeatRef.current
-      if (r.delayTimeout !== null) clearTimeout(r.delayTimeout)
-      if (r.interval !== null) clearInterval(r.interval)
-      navigationRepeatRef.current = { delayTimeout: null, interval: null }
+      if (r.repeatTimeout !== null) clearTimeout(r.repeatTimeout)
+      navigationRepeatRef.current = { repeatTimeout: null }
     }
 
     const clearArrowRepeatState = () => {
@@ -89,39 +88,54 @@ export function useFilmstripKeyboard(options: {
       clearNavigationRepeat()
       const step = lastArrowStepRef.current
       if (step === null) return
-      navigationRepeatRef.current.delayTimeout = setTimeout(() => {
-        navigationRepeatRef.current.delayTimeout = null
-        navigationRepeatRef.current.interval = setInterval(() => {
-          const snap = snapshotRef.current
-          if (shortcutsInactive(snap)) return
+      const tick = () => {
+        if (arrowsHeldRef.current.size === 0) return
+        const snap = snapshotRef.current
+        if (!shortcutsInactive(snap)) {
           const st = lastArrowStepRef.current
-          if (st === null) return
-          const nextPath = nextSelectablePath(
-            snap.imagePaths,
-            snap.selectedPath,
-            st,
-          )
-          if (nextPath) setSelectedPathRef.current(nextPath)
-        }, ARROW_REPEAT_INTERVAL_MS)
-      }, ARROW_REPEAT_INITIAL_DELAY_MS)
+          if (st !== null) {
+            const nextPath = nextSelectablePath(
+              snap.imagePaths,
+              snap.selectedPath,
+              st,
+            )
+            if (nextPath) setSelectedPathRef.current(nextPath)
+          }
+        }
+        navigationRepeatRef.current.repeatTimeout = setTimeout(
+          tick,
+          ARROW_REPEAT_INTERVAL_MS,
+        )
+      }
+      navigationRepeatRef.current.repeatTimeout = setTimeout(
+        tick,
+        ARROW_REPEAT_INITIAL_DELAY_MS,
+      )
     }
 
     const scheduleGridArrowRepeat = () => {
       clearNavigationRepeat()
       const dir = lastGridDirectionRef.current
       if (dir === null) return
-      navigationRepeatRef.current.delayTimeout = setTimeout(() => {
-        navigationRepeatRef.current.delayTimeout = null
-        navigationRepeatRef.current.interval = setInterval(() => {
-          const snap = snapshotRef.current
-          if (shortcutsInactive(snap)) return
+      const tick = () => {
+        if (arrowsHeldRef.current.size === 0) return
+        const snap = snapshotRef.current
+        if (!shortcutsInactive(snap)) {
           const actions = actionsRef.current
-          if (!actions?.isMulti()) return
-          const d = lastGridDirectionRef.current
-          if (d === null) return
-          actions.onNavigateGrid(d)
-        }, ARROW_REPEAT_INTERVAL_MS)
-      }, ARROW_REPEAT_INITIAL_DELAY_MS)
+          if (actions?.isMulti()) {
+            const d = lastGridDirectionRef.current
+            if (d !== null) actions.onNavigateGrid(d)
+          }
+        }
+        navigationRepeatRef.current.repeatTimeout = setTimeout(
+          tick,
+          ARROW_REPEAT_INTERVAL_MS,
+        )
+      }
+      navigationRepeatRef.current.repeatTimeout = setTimeout(
+        tick,
+        ARROW_REPEAT_INITIAL_DELAY_MS,
+      )
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
