@@ -1,5 +1,6 @@
 /** Limits concurrent thumbnail generation so the Rust side is not flooded. */
-const MAX_CONCURRENT = 4;
+/** Higher throughput warms large folders faster; Rust still does disk cache + decode work. */
+const MAX_CONCURRENT = 12;
 
 let active = 0;
 const waitQueue: Array<() => void> = [];

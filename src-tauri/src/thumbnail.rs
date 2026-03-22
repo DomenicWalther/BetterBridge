@@ -3,17 +3,28 @@
 //! Override the cache directory with `BETTERBRIDGE_THUMBNAIL_CACHE` (absolute path). Used by tests
 //! and optional tooling; production default remains under the user home directory.
 
-use image::{DynamicImage, ImageReader, Limits, RgbImage};
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageReader, Limits, RgbImage};
 use std::io::Read;
 use std::panic::AssertUnwindSafe;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
-use turbojpeg::{Decompressor, Image as TjImage, PixelFormat, ScalingFactor};
+use turbojpeg::{
+    read_header as tj_read_header, Decompressor, Image as TjImage, PixelFormat, ScalingFactor,
+};
 
 /// Longest edge for generated thumbnails (grid-friendly).
 const THUMB_MAX: u32 = 256;
+
+/// Main viewer: bounded JPEG so the webview never decodes full-res originals.
+const PREVIEW_MAX: u32 = 1920;
+
+/// Bumped when thumbnail semantics change (e.g. EXIF) so stale cache files are regenerated.
+const THUMB_CACHE_ALG: &str = "exif_orient_v2_tj_order";
+
+const PREVIEW_CACHE_ALG: &str = "preview_1920_exif_v2_tj_order";
 
 fn cache_root() -> Result<PathBuf, String> {
     if let Ok(raw) = std::env::var("BETTERBRIDGE_THUMBNAIL_CACHE") {
@@ -30,7 +41,7 @@ fn cache_root() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn cache_key(source: &Path) -> Result<String, String> {
+fn cache_key(source: &Path, cache_alg: &str) -> Result<String, String> {
     let meta = fs::metadata(source).map_err(|e| format!("Cannot read file metadata: {e}"))?;
     let abs = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
     let modified = meta
@@ -39,7 +50,7 @@ fn cache_key(source: &Path) -> Result<String, String> {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let payload = format!("{}|{}|{}", abs.display(), meta.len(), modified);
+    let payload = format!("{}|{}|{}|{}", abs.display(), meta.len(), modified, cache_alg);
     let h = Sha256::digest(payload.as_bytes());
     Ok(format!("{h:x}"))
 }
@@ -107,17 +118,43 @@ fn jpeg_scale_for_thumbnail(max_side: usize) -> ScalingFactor {
     }
 }
 
+/// DCT scale toward ~1920px long edge (viewer), not 256px thumbs.
+fn jpeg_scale_for_preview(max_side: usize) -> ScalingFactor {
+    if max_side > 8192 {
+        ScalingFactor::ONE_EIGHTH
+    } else if max_side > 4096 {
+        ScalingFactor::ONE_QUARTER
+    } else if max_side > 2048 {
+        ScalingFactor::ONE_HALF
+    } else {
+        ScalingFactor::ONE
+    }
+}
+
 /// Fast path: libjpeg-turbo decodes with fractional scaling in the DCT phase (not full-res + resize).
 fn load_jpeg_via_turbojpeg(path: &Path) -> Option<DynamicImage> {
+    load_jpeg_via_turbojpeg_scaled(path, jpeg_scale_for_thumbnail)
+}
+
+fn load_jpeg_via_turbojpeg_preview(path: &Path) -> Option<DynamicImage> {
+    load_jpeg_via_turbojpeg_scaled(path, jpeg_scale_for_preview)
+}
+
+fn load_jpeg_via_turbojpeg_scaled(
+    path: &Path,
+    pick_scale: fn(usize) -> ScalingFactor,
+) -> Option<DynamicImage> {
     let data = fs::read(path).ok()?;
-    let mut dec = Decompressor::new().ok()?;
-    let header = dec.read_header(&data).ok()?;
+    // Read dimensions on a throwaway decompressor. The TurboJPEG API expects
+    // `set_scaling_factor` before `read_header` on the *same* instance that will
+    // call `decompress`; calling `read_header` first can leave libjpeg state wrong
+    // and corrupt scaled output (see turbojpeg `Decompressor::decompress` docs).
+    let header = tj_read_header(&data).ok()?;
     if header.is_lossless {
         return None;
     }
     let max_side = header.width.max(header.height);
-    let scale = jpeg_scale_for_thumbnail(max_side);
-    dec.set_scaling_factor(scale).ok()?;
+    let scale = pick_scale(max_side);
     let scaled = header.scaled(scale);
     let w = scaled.width;
     let h = scaled.height;
@@ -126,6 +163,8 @@ fn load_jpeg_via_turbojpeg(path: &Path) -> Option<DynamicImage> {
     }
     let ww = u32::try_from(w).ok()?;
     let hh = u32::try_from(h).ok()?;
+    let mut dec = Decompressor::new().ok()?;
+    dec.set_scaling_factor(scale).ok()?;
     let mut image = TjImage {
         pixels: vec![0u8; 3 * w * h],
         width: w,
@@ -140,33 +179,94 @@ fn load_jpeg_via_turbojpeg(path: &Path) -> Option<DynamicImage> {
 
 /// Decode with strict limits for non-JPEG or when TurboJPEG is unavailable.
 fn decode_with_limits(path: &Path) -> Result<DynamicImage, image::ImageError> {
+    decode_with_limits_max(path, 4096)
+}
+
+fn decode_with_limits_preview(path: &Path) -> Result<DynamicImage, image::ImageError> {
+    decode_with_limits_max(path, 8192)
+}
+
+fn decode_with_limits_max(path: &Path, max_edge: u32) -> Result<DynamicImage, image::ImageError> {
     let mut reader = ImageReader::open(path)?;
     let mut limits = Limits::default();
-    limits.max_image_width = Some(4096);
-    limits.max_image_height = Some(4096);
-    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits.max_image_width = Some(max_edge);
+    limits.max_image_height = Some(max_edge);
+    limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
     reader.decode()
 }
 
+/// EXIF orientation from the same path the decoder would use (TurboJPEG bypasses this, so we apply separately).
+fn decoder_orientation(path: &Path) -> Orientation {
+    let Ok(reader) = ImageReader::open(path) else {
+        return Orientation::NoTransforms;
+    };
+    let Ok(reader) = reader.with_guessed_format() else {
+        return Orientation::NoTransforms;
+    };
+    let Ok(mut decoder) = reader.into_decoder() else {
+        return Orientation::NoTransforms;
+    };
+    decoder.orientation().unwrap_or(Orientation::NoTransforms)
+}
+
 fn load_source_image(path: &Path) -> DynamicImage {
-    if is_jpeg_file(path) {
+    let orientation = decoder_orientation(path);
+
+    let mut img = if is_jpeg_file(path) {
         if let Some(img) = load_jpeg_via_turbojpeg(path) {
-            return img;
+            img
+        } else {
+            match decode_with_limits(path) {
+                Ok(img) => img,
+                Err(_) => try_embedded_jpeg(path).unwrap_or_else(gray_placeholder),
+            }
         }
+    } else {
+        match decode_with_limits(path) {
+            Ok(img) => img,
+            Err(_) => try_embedded_jpeg(path).unwrap_or_else(gray_placeholder),
+        }
+    };
+
+    img.apply_orientation(orientation);
+    img
+}
+
+/// Decode path for main viewer (larger intermediate than grid thumbs).
+fn load_source_image_preview(path: &Path) -> DynamicImage {
+    let orientation = decoder_orientation(path);
+
+    let mut img = if is_jpeg_file(path) {
+        if let Some(img) = load_jpeg_via_turbojpeg_preview(path) {
+            img
+        } else {
+            match decode_with_limits_preview(path) {
+                Ok(img) => img,
+                Err(_) => try_embedded_jpeg(path).unwrap_or_else(gray_placeholder),
+            }
+        }
+    } else {
+        match decode_with_limits_preview(path) {
+            Ok(img) => img,
+            Err(_) => try_embedded_jpeg(path).unwrap_or_else(gray_placeholder),
+        }
+    };
+
+    img.apply_orientation(orientation);
+    img
+}
+
+fn resize_to_max_edge(img: DynamicImage, max_edge: u32) -> DynamicImage {
+    let (w, h) = (img.width(), img.height());
+    if w <= max_edge && h <= max_edge {
+        return img;
     }
-    match decode_with_limits(path) {
-        Ok(img) => img,
-        Err(_) => try_embedded_jpeg(path).unwrap_or_else(gray_placeholder),
-    }
+    img.thumbnail(max_edge, max_edge)
 }
 
 fn resize_thumbnail(img: DynamicImage) -> DynamicImage {
-    let (w, h) = (img.width(), img.height());
-    if w <= THUMB_MAX && h <= THUMB_MAX {
-        return img;
-    }
-    img.thumbnail(THUMB_MAX, THUMB_MAX)
+    resize_to_max_edge(img, THUMB_MAX)
 }
 
 fn ensure_thumbnail_sync_impl(source_path: &str) -> Result<String, String> {
@@ -175,7 +275,7 @@ fn ensure_thumbnail_sync_impl(source_path: &str) -> Result<String, String> {
         return Err("Path is not a file".into());
     }
 
-    let key = cache_key(source)?;
+    let key = cache_key(source, THUMB_CACHE_ALG)?;
     let root = cache_root()?;
     let dest = root.join(format!("{key}.jpg"));
 
@@ -195,12 +295,47 @@ fn ensure_thumbnail_sync_impl(source_path: &str) -> Result<String, String> {
     Ok(dest.to_string_lossy().into_owned())
 }
 
+fn ensure_preview_sync_impl(source_path: &str) -> Result<String, String> {
+    let source = Path::new(source_path);
+    if !source.is_file() {
+        return Err("Path is not a file".into());
+    }
+
+    let key = cache_key(source, PREVIEW_CACHE_ALG)?;
+    let root = cache_root()?;
+    let dest = root.join(format!("{key}_pvw.jpg"));
+
+    if dest.is_file() {
+        return Ok(dest.to_string_lossy().into_owned());
+    }
+
+    let img = load_source_image_preview(source);
+    let preview = resize_to_max_edge(img, PREVIEW_MAX);
+
+    let tmp = dest.with_extension("tmp");
+    preview
+        .save_with_format(&tmp, image::ImageFormat::Jpeg)
+        .map_err(|e| format!("Failed to write preview: {e}"))?;
+    fs::rename(&tmp, &dest).map_err(|e| format!("Failed to finalize preview: {e}"))?;
+
+    Ok(dest.to_string_lossy().into_owned())
+}
+
 /// Generates a JPEG under the cache dir and returns its absolute path string.
 pub fn ensure_thumbnail_sync(source_path: &str) -> Result<String, String> {
     let owned = source_path.to_owned();
     match std::panic::catch_unwind(AssertUnwindSafe(|| ensure_thumbnail_sync_impl(&owned))) {
         Ok(res) => res,
         Err(_) => Err("Thumbnail generation panicked".into()),
+    }
+}
+
+/// Bounded main-viewer JPEG (~1920px); avoids full-res decode in the webview.
+pub fn ensure_preview_sync(source_path: &str) -> Result<String, String> {
+    let owned = source_path.to_owned();
+    match std::panic::catch_unwind(AssertUnwindSafe(|| ensure_preview_sync_impl(&owned))) {
+        Ok(res) => res,
+        Err(_) => Err("Preview generation panicked".into()),
     }
 }
 
@@ -217,6 +352,54 @@ mod tests {
         fn drop(&mut self) {
             std::env::remove_var(self.0);
         }
+    }
+
+    #[test]
+    fn ensure_preview_creates_cache_and_hits_second_time() {
+        let _guard = CACHE_ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_root = tmp.path().join("previews");
+        std::env::set_var(
+            "BETTERBRIDGE_THUMBNAIL_CACHE",
+            cache_root.to_string_lossy().as_ref(),
+        );
+        let _unset = UnsetEnvVar("BETTERBRIDGE_THUMBNAIL_CACHE");
+
+        let dir = tempfile::tempdir().unwrap();
+        let png_path = dir.path().join("big.png");
+        let img = RgbImage::from_pixel(400, 400, Rgb([10, 20, 30]));
+        img.save_with_format(&png_path, image::ImageFormat::Png).unwrap();
+
+        let p = png_path.to_string_lossy().to_string();
+        let a = ensure_preview_sync(&p).unwrap();
+        assert!(Path::new(&a).is_file());
+        let b = ensure_preview_sync(&p).unwrap();
+        assert_eq!(a, b);
+    }
+
+    /// Wide JPEG with long edge > 2048 exercises TurboJPEG IDCT scaling on the preview path.
+    #[test]
+    fn jpeg_preview_scaled_decode_produces_valid_dimensions() {
+        let _guard = CACHE_ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_root = tmp.path().join("previews-jpeg");
+        std::env::set_var(
+            "BETTERBRIDGE_THUMBNAIL_CACHE",
+            cache_root.to_string_lossy().as_ref(),
+        );
+        let _unset = UnsetEnvVar("BETTERBRIDGE_THUMBNAIL_CACHE");
+
+        let dir = tempfile::tempdir().unwrap();
+        let jpg_path = dir.path().join("wide.jpg");
+        let img = RgbImage::from_pixel(2200, 100, Rgb([40, 80, 120]));
+        img.save_with_format(&jpg_path, image::ImageFormat::Jpeg).unwrap();
+
+        let p = jpg_path.to_string_lossy().to_string();
+        let cached = ensure_preview_sync(&p).unwrap();
+        let out = image::open(&cached).expect("cached preview decodable");
+        let (w, h) = (out.width(), out.height());
+        assert!(w <= PREVIEW_MAX && h <= PREVIEW_MAX, "{w}x{h}");
+        assert!(w > 0 && h > 0);
     }
 
     #[test]
@@ -249,9 +432,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x.bin");
         fs::write(&path, b"a").unwrap();
-        let k1 = cache_key(&path).unwrap();
+        let k1 = cache_key(&path, THUMB_CACHE_ALG).unwrap();
         fs::write(&path, b"bb").unwrap();
-        let k2 = cache_key(&path).unwrap();
+        let k2 = cache_key(&path, THUMB_CACHE_ALG).unwrap();
         assert_ne!(k1, k2);
     }
 
