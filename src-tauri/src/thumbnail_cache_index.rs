@@ -3,11 +3,24 @@
 //! See [2026-03-22-thumbnail-cache-eviction-design.md](../../../docs/superpowers/specs/2026-03-22-thumbnail-cache-eviction-design.md).
 //!
 //! Override max bytes with `BETTERBRIDGE_THUMBNAIL_CACHE_MAX_BYTES` (decimal integer, bytes).
+//!
+//! ## Locking
+//!
+//! - **Read path** ([`resident_row_exists`], [`open_index_readonly`]): no app-level lock; each call
+//!   opens a short-lived read-only SQLite connection. WAL allows concurrent readers while writers run.
+//! - **Write path** ([`upsert_resident`] + [`evict_until_within_cap`], and [`touch_resident`] +
+//!   [`evict_until_within_cap`] on cache hits): take [`THUMBNAIL_CACHE_BOOKKEEPING`] **write** so
+//!   eviction does not race other eviction or upserts. Use [`with_write_lock`] to open one
+//!   read/write connection under that guard.
+//! - **Updates without eviction** ([`delete_row_if_file_missing`], [`touch_resident`] if used alone):
+//!   do not take [`THUMBNAIL_CACHE_BOOKKEEPING`]; use a dedicated [`open_index`] connection. SQLite
+//!   serializes writers at the database.
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::RwLock;
 
 /// Default total on-disk budget for JPEG cache files (10 GiB, base 1024).
 pub const DEFAULT_MAX_CACHE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
@@ -39,11 +52,67 @@ fn index_path(cache_root: &Path) -> PathBuf {
     cache_root.join(INDEX_FILENAME)
 }
 
+/// Serializes LRU **writes**: `upsert` / `touch` paired with [`evict_until_within_cap`], and eviction
+/// alone. **Do not** take this for read-only checks ([`resident_row_exists`]) or for standalone
+/// [`delete_row_if_file_missing`].
+///
+/// Read-only lookups never acquire this lock; only [`with_write_lock`] takes [`RwLock::blocking_write`]
+/// (safe from `spawn_blocking` / blocking threads).
+pub static THUMBNAIL_CACHE_BOOKKEEPING: RwLock<()> = RwLock::const_new(());
+
+/// Opens the index read-only (`SQLITE_OPEN_READ_ONLY`) for `SELECT`-only work. Fails if the index
+/// file is missing (callers treating “no DB” as empty should use [`resident_row_exists`] instead).
+pub fn open_index_readonly(cache_root: &Path) -> Result<Connection, String> {
+    let path = index_path(cache_root);
+    let conn = Connection::open_with_flags(
+        path.as_path(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("Cannot open thumbnail cache index read-only: {e}"))?;
+    conn.busy_timeout(Duration::from_millis(5000))
+        .map_err(|e| e.to_string())?;
+    Ok(conn)
+}
+
+/// Lock-free existence check: `SELECT` on a short-lived read-only connection (no
+/// [`THUMBNAIL_CACHE_BOOKKEEPING`]). Returns `Ok(false)` if the index file does not exist yet.
+pub fn resident_row_exists(cache_root: &Path, abs_path: &Path) -> Result<bool, String> {
+    if !index_path(cache_root).is_file() {
+        return Ok(false);
+    }
+    let rel = rel_path_for_abs(cache_root, abs_path)?;
+    let conn = open_index_readonly(cache_root)?;
+    let found = conn
+        .query_row(
+            "SELECT 1 FROM cache_entries WHERE rel_path = ?1 LIMIT 1",
+            [&rel],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|e| format!("Cannot query cache index: {e}"))?;
+    Ok(found.is_some())
+}
+
+/// Runs `f` while holding the write lock used for eviction and insert/touch+evict sequences.
+/// Opens a single read/write [`Connection`] and passes it to `f`.
+pub fn with_write_lock<F, R>(cache_root: &Path, f: F) -> Result<R, String>
+where
+    F: FnOnce(&Connection) -> Result<R, String>,
+{
+    let _guard = THUMBNAIL_CACHE_BOOKKEEPING.blocking_write();
+    let conn = open_index(cache_root)?;
+    f(&conn)
+}
+
 pub fn open_index(cache_root: &Path) -> Result<Connection, String> {
     let path = index_path(cache_root);
     let conn = Connection::open(&path).map_err(|e| format!("Cannot open thumbnail cache index: {e}"))?;
     conn
         .pragma_update(None, "journal_mode", "WAL")
+        .map_err(|e| e.to_string())?;
+    conn.execute_batch("PRAGMA synchronous = NORMAL;")
+        .map_err(|e| e.to_string())?;
+    conn.execute_batch("PRAGMA cache_size = -32000;")
         .map_err(|e| e.to_string())?;
     conn.busy_timeout(std::time::Duration::from_millis(5000))
         .map_err(|e| e.to_string())?;
@@ -112,6 +181,7 @@ pub fn upsert_resident(conn: &Connection, cache_root: &Path, abs_path: &Path) ->
 }
 
 /// Mark cache hit: update last access; if row missing (legacy file), upsert from stat.
+#[allow(dead_code)] // Reserved for background LRU; not used on thumbnail cache hit hot path.
 pub fn touch_resident(conn: &Connection, cache_root: &Path, abs_path: &Path) -> Result<(), String> {
     let meta = fs::metadata(abs_path).map_err(|e| format!("Cannot stat cache file: {e}"))?;
     let rel = rel_path_for_abs(cache_root, abs_path)?;
@@ -215,6 +285,43 @@ mod tests {
         assert!(b.exists());
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM cache_entries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn resident_row_exists_false_without_index_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let p = root.join("x.jpg");
+        assert!(!resident_row_exists(root, &p).unwrap());
+    }
+
+    #[test]
+    fn resident_row_exists_true_after_upsert_under_write_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dest = root.join("k.jpg");
+        fs::File::create(&dest).unwrap().write_all(&[0u8; 10]).unwrap();
+
+        assert!(!resident_row_exists(root, &dest).unwrap());
+
+        with_write_lock(root, |conn| {
+            upsert_resident(conn, root, &dest)?;
+            evict_until_within_cap(conn, root, DEFAULT_MAX_CACHE_BYTES)?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(resident_row_exists(root, &dest).unwrap());
+
+        let ro = open_index_readonly(root).unwrap();
+        let n: i64 = ro
+            .query_row(
+                "SELECT COUNT(*) FROM cache_entries WHERE rel_path = ?1",
+                ["k.jpg"],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(n, 1);
     }

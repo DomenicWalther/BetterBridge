@@ -1,4 +1,4 @@
 [[permission]]
 identifier = "allow-thumbnails"
 description = "Generate and read cached JPEG thumbnails for the grid."
-commands.allow = ["ensure_thumbnail", "ensure_preview"]
+commands.allow = ["ensure_thumbnail", "ensure_preview", "debug_single_file"]

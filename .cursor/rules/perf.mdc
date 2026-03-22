@@ -1,0 +1,227 @@
+---
+description: Performance rules for BetterBridge — enforced on every change touching the thumbnail pipeline, file I/O, decode, cache, rating, or image list code paths.
+globs:
+  - src-tauri/src/**/*.rs
+  - src-tauri/Cargo.toml
+  - src/components/FileList.tsx
+  - src/lib/mediaWorkLimiter.ts
+  - src/lib/thumbnailLimiter.ts
+---
+
+# BetterBridge Performance Rules
+
+Every rule below is non-negotiable for code that touches file I/O, image decode,
+thumbnail cache, rating persistence, or the core image list. Violating any rule
+requires a documented performance justification with benchmark evidence.
+
+---
+
+## Rule 1 — Threading model
+
+rayon for CPU-bound work (decode, resize). Tokio only for I/O scheduling.
+Never call blocking or CPU-heavy code directly inside a `tokio::spawn` or
+`async fn` without `spawn_blocking`.
+
+**Correct:**
+
+```rust
+tokio::task::spawn_blocking(|| decode_thumbnail(bytes)).await
+```
+
+**Incorrect:**
+
+```rust
+tokio::spawn(async { decode_thumbnail(bytes) }) // blocks runtime thread
+```
+
+---
+
+## Rule 2 — File I/O
+
+Prefer `memmap2` for files larger than 256 KB. Use `tokio::fs` for async
+enumeration. Never use `std::fs` inside an async context without
+`spawn_blocking`.
+
+**Correct:**
+
+```rust
+let mmap = unsafe { Mmap::map(&file)? };
+let soi = memchr::memmem::find(&mmap, &[0xFF, 0xD8])?;
+```
+
+**Incorrect:**
+
+```rust
+let bytes = std::fs::read(&path)?; // blocking read inside async
+```
+
+---
+
+## Rule 3 — JPEG extraction
+
+The embedded JPEG in a RAW file must be located using the `memchr` crate
+(`0xFF 0xD8` pattern), not a manual byte loop. `memchr` uses SIMD intrinsics
+internally and is orders of magnitude faster than a hand-written scan.
+
+**Correct:**
+
+```rust
+let soi = memchr::memmem::find(&mmap, &[0xFF, 0xD8])?;
+let eoi = memchr::memmem::find(&mmap[soi..], &[0xFF, 0xD9])?;
+let jpeg = &mmap[soi..soi + eoi + 2];
+```
+
+**Incorrect:**
+
+```rust
+for (i, window) in bytes.windows(2).enumerate() {
+    if window == [0xFF, 0xD8] { ... } // byte-by-byte, no SIMD
+}
+```
+
+---
+
+## Rule 4 — Parallelism
+
+All folder scans must use `rayon::par_iter` or a bounded channel with N worker
+threads where N = `num_cpus::get()`. Never process files sequentially in the
+hot path. The pipeline shape must be:
+
+```
+tokio::fs reads dir entries → crossbeam channel → rayon worker pool decodes
+→ crossbeam channel → Tauri emit per thumbnail → frontend patches cell
+```
+
+---
+
+## Rule 5 — Thumbnail disk cache
+
+Every decoded thumbnail must be written to a disk cache keyed by:
+
+```
+blake3(filepath + mtime + filesize)
+```
+
+On folder open, check cache before decode. Cache must be invalidated only when
+mtime or filesize changes — never by filename alone. Cache lives in a
+`.bridge_cache/` directory in the workspace root.
+
+---
+
+## Rule 6 — Buffer reuse
+
+Decode buffers must be pre-allocated per thread and reused across files.
+No per-file `Vec::new()` in decode loops. Use a thread-local or pass a
+`&mut Vec<u8>` scratch buffer into decode functions.
+
+---
+
+## Rule 7 — Frontend streaming
+
+Thumbnails must be sent to the frontend incrementally via Tauri events
+(emit per thumbnail), never batched until all are ready. The UI must render
+each thumbnail as it arrives. The Rust side must never hold a complete `Vec`
+of all thumbnails before sending.
+
+---
+
+## Rule 8 — No trait objects in hot path
+
+Do not wrap hot-path functions in trait objects (`Box<dyn Fn>`) — use generics
+or direct calls. Trait objects add vtable indirection in the decode loop.
+
+---
+
+## Rule 9 — Benchmarks required
+
+Any function touching file I/O, decode, or cache lookup must have a `criterion`
+benchmark. No performance-sensitive change without a before/after bench result.
+Run with: `cargo bench`
+
+---
+
+## Rule 10 — Profile before optimising
+
+`cargo flamegraph` or `samply` must be run before any new optimisation is added.
+Gut feeling is not a benchmark. Optimise what the flamegraph shows, nothing else.
+
+---
+
+## Rule 11 — Core data structure
+
+The canonical image list must be a `Vec<ImageEntry>` (contiguous, cache-friendly,
+optimised for iteration and sort). Never use `HashMap` as the primary collection —
+`HashMap` exists only for O(1) cache lookups by hash key in the thumbnail cache.
+
+`ImageEntry` must be defined as:
+
+```rust
+struct ImageEntry {
+    path: Arc<str>,
+    mtime: u64,
+    filesize: u64,
+    thumbnail: Option<Vec<u8>>,
+    rating: u8,
+    flag: Flag,
+}
+```
+
+A separate `Vec<usize>` (the view index) represents the current filtered/sorted
+view. Filter and sort operations rebuild this index vec — they never mutate or
+reorder the source `Vec`. Access pattern:
+
+```
+images[view[n]]  →  O(1) random access with cache-local data
+```
+
+This means:
+
+- Rating/flagging = one field write, O(1), no reallocation
+- Filter to 5-stars = one O(n) pass, rebuild view vec
+- Sort by date = sort the view vec only, source Vec untouched
+- Thumbnail arrives = `images[i].thumbnail = Some(bytes)`, patch UI at index i
+- Jump to image N = `view[N]` into images, O(1)
+
+A `BinaryHeap` or priority queue must NOT be used for the image list. It has no
+random access, cannot be filtered by predicate, and must be drained destructively
+to iterate. The one valid use of a heap in this codebase is inside the decode
+pipeline to prioritise decoding viewport-visible images first, ordered by
+distance from current scroll position.
+
+---
+
+## Rule 12 — Rating persistence: write-behind pattern
+
+Ratings are written to `ImageEntry` in memory immediately on keypress (already
+handled by optimistic rendering). Never `await` a DB write in the rating hot path.
+
+A dedicated flush thread — not tokio, not rayon, a plain `std::thread` — owns the
+SQLite connection exclusively and drains a `crossbeam::channel` of
+`(image_id, rating)` dirty entries. No other thread touches this connection.
+
+Flush triggers:
+
+- Every 300 ms (timer in the flush thread)
+- Queue depth exceeds 50 entries
+- Folder close / app shutdown (drain fully before exit)
+
+All dirty entries flushed in a single transaction:
+
+```sql
+BEGIN;
+INSERT OR REPLACE INTO ratings (id, rating) VALUES (?, ?), ...;
+COMMIT;
+```
+
+SQLite must be configured with these PRAGMAs on connection open:
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA cache_size = -32000;
+```
+
+WAL mode is non-negotiable. It allows concurrent reads during writes, which
+matters when the thumbnail cache reader and the rating flush writer overlap.
+Default `journal_mode = DELETE` takes a full exclusive lock on every write.
+Never change these PRAGMAs without a documented performance justification.

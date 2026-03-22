@@ -3,10 +3,12 @@ mod thumbnail_cache_index;
 mod ratings;
 
 use ratings::{get_ratings, set_rating, RatingsState};
+use tauri::Manager;
 
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
+use tokio::sync::oneshot;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,8 +39,9 @@ fn list_directory(path: String) -> Result<Vec<FsEntry>, String> {
             if name.starts_with('.') {
                 return None;
             }
+            let ft = e.file_type().ok()?;
+            let is_directory = ft.is_dir();
             let path = e.path();
-            let is_directory = path.is_dir();
             let path_str = path.to_string_lossy().into_owned();
             Some(FsEntry {
                 name,
@@ -60,17 +63,31 @@ fn list_directory(path: String) -> Result<Vec<FsEntry>, String> {
 /// Returns the absolute path to a JPEG thumbnail under `~/.betterbridge/thumbnails/`.
 #[tauri::command]
 async fn ensure_thumbnail(path: String) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || thumbnail::ensure_thumbnail_sync(&path))
-        .await
-        .map_err(|e| format!("Thumbnail task failed: {e}"))?
+    let (tx, rx) = oneshot::channel();
+    rayon::spawn(move || {
+        let result = thumbnail::ensure_thumbnail_sync(&path);
+        let _ = tx.send(result);
+    });
+    rx.await.map_err(|_| "Thumbnail task channel closed".to_string())?
 }
 
 /// Bounded ~1920px preview JPEG for the main viewer (avoids decoding full originals in the webview).
 #[tauri::command]
 async fn ensure_preview(path: String) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || thumbnail::ensure_preview_sync(&path))
+    let (tx, rx) = oneshot::channel();
+    rayon::spawn(move || {
+        let result = thumbnail::ensure_preview_sync(&path);
+        let _ = tx.send(result);
+    });
+    rx.await.map_err(|_| "Preview task channel closed".to_string())?
+}
+
+/// Temporary: thumbnail pipeline diagnostics for a single file (SOI scan, embed decode, cache hit).
+#[tauri::command]
+async fn debug_single_file(path: String) -> Result<thumbnail::ThumbnailDebugInfo, String> {
+    tokio::task::spawn_blocking(move || thumbnail::debug_single_file_sync(&path))
         .await
-        .map_err(|e| format!("Preview task failed: {e}"))?
+        .map_err(|e| format!("Debug task failed: {e}"))?
 }
 
 #[cfg(test)]
@@ -129,9 +146,15 @@ pub fn run() {
             list_directory,
             ensure_thumbnail,
             ensure_preview,
+            debug_single_file,
             get_ratings,
             set_rating
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                app.state::<RatingsState>().shutdown_flush();
+            }
+        });
 }

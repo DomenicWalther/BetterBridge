@@ -1,11 +1,20 @@
 //! Star ratings stored under `{libraryRoot}/.betterbridge/ratings.sqlite`.
 
+use crossbeam_channel::{after, select, unbounded, Receiver, Sender};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::State;
+
+/// `(library_root_key, rel_path, stars)` — root key is the canonical root string so the flush
+/// thread opens the correct per-library DB (write-behind queue item).
+pub type DirtyEntry = (String, String, u8);
+pub type DirtyQueue = crossbeam_channel::Sender<DirtyEntry>;
 
 /// Extension set must match [isImageFilename.ts](../../../src/lib/isImageFilename.ts).
 fn is_image_filename(name: &str) -> bool {
@@ -67,6 +76,10 @@ fn open_or_create_db(root: &Path) -> Result<Connection, String> {
     let conn = Connection::open(&db_path).map_err(|e| format!("Cannot open ratings DB: {e}"))?;
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "synchronous", "NORMAL")
+        .map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "cache_size", "-32000")
+        .map_err(|e| e.to_string())?;
     conn.busy_timeout(std::time::Duration::from_millis(5000))
         .map_err(|e| e.to_string())?;
     conn.execute_batch(
@@ -89,15 +102,183 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn flush_one_root_batch(conn: &mut Connection, entries: &[(String, u8)]) -> Result<(), String> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut last: HashMap<String, u8> = HashMap::new();
+    for (rel, stars) in entries {
+        last.insert(rel.clone(), *stars);
+    }
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    for (rel, stars) in last {
+        if stars == 0 {
+            tx.execute("DELETE FROM ratings WHERE rel_path = ?1", [&rel])
+                .map_err(|e| e.to_string())?;
+        } else {
+            let t = now_ms();
+            tx.execute(
+                "INSERT OR REPLACE INTO ratings (rel_path, stars, updated_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![rel, stars as i64, t],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn flush_all_pending(
+    buf: &mut Vec<(String, String, u8)>,
+    writers: &mut HashMap<String, Connection>,
+) {
+    if buf.is_empty() {
+        return;
+    }
+    let mut by_root: HashMap<String, Vec<(String, u8)>> = HashMap::new();
+    for (root_key, rel, stars) in buf.drain(..) {
+        by_root
+            .entry(root_key)
+            .or_default()
+            .push((rel, stars));
+    }
+    for (root_key, batch) in by_root {
+        let conn = match writers.entry(root_key) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(v) => match open_or_create_db(Path::new(v.key())) {
+                Ok(c) => v.insert(c),
+                Err(e) => {
+                    eprintln!("ratings: open writer DB failed: {e}");
+                    continue;
+                }
+            },
+        };
+        if let Err(e) = flush_one_root_batch(conn, &batch) {
+            eprintln!("ratings: flush failed: {e}");
+        }
+    }
+}
+
+fn ratings_flush_loop(
+    dirty_rx: Receiver<(String, String, u8)>,
+    shutdown_rx: Receiver<()>,
+) {
+    let mut buf: Vec<(String, String, u8)> = Vec::new();
+    let mut writers: HashMap<String, Connection> = HashMap::new();
+
+    loop {
+        if buf.is_empty() {
+            select! {
+                recv(shutdown_rx) -> _ => {
+                    flush_all_pending(&mut buf, &mut writers);
+                    while let Ok(d) = dirty_rx.try_recv() {
+                        buf.push(d);
+                        if buf.len() >= 50 {
+                            flush_all_pending(&mut buf, &mut writers);
+                        }
+                    }
+                    flush_all_pending(&mut buf, &mut writers);
+                    return;
+                }
+                recv(dirty_rx) -> msg => {
+                    match msg {
+                        Ok(d) => {
+                            buf.push(d);
+                            if buf.len() >= 50 {
+                                flush_all_pending(&mut buf, &mut writers);
+                            }
+                        }
+                        Err(_) => {
+                            flush_all_pending(&mut buf, &mut writers);
+                            return;
+                        }
+                    }
+                }
+            }
+        } else if buf.len() >= 50 {
+            flush_all_pending(&mut buf, &mut writers);
+        } else {
+            select! {
+                recv(shutdown_rx) -> _ => {
+                    flush_all_pending(&mut buf, &mut writers);
+                    while let Ok(d) = dirty_rx.try_recv() {
+                        buf.push(d);
+                        if buf.len() >= 50 {
+                            flush_all_pending(&mut buf, &mut writers);
+                        }
+                    }
+                    flush_all_pending(&mut buf, &mut writers);
+                    return;
+                }
+                recv(dirty_rx) -> msg => {
+                    match msg {
+                        Ok(d) => {
+                            buf.push(d);
+                            if buf.len() >= 50 {
+                                flush_all_pending(&mut buf, &mut writers);
+                            }
+                        }
+                        Err(_) => {
+                            flush_all_pending(&mut buf, &mut writers);
+                            return;
+                        }
+                    }
+                }
+                recv(after(Duration::from_millis(300))) -> _ => {
+                    flush_all_pending(&mut buf, &mut writers);
+                }
+            }
+        }
+    }
+}
+
 pub struct RatingsState {
     inner: Mutex<Option<(String, Connection)>>,
+    dirty_tx: DirtyQueue,
+    shutdown_tx: Mutex<Option<Sender<()>>>,
+    flush_join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl RatingsState {
+    pub fn new() -> Self {
+        let (dirty_tx, dirty_rx) = unbounded::<(String, String, u8)>();
+        let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded(1);
+        let handle = std::thread::spawn(move || ratings_flush_loop(dirty_rx, shutdown_rx));
+        Self {
+            inner: Mutex::new(None),
+            dirty_tx,
+            shutdown_tx: Mutex::new(Some(shutdown_tx)),
+            flush_join: Mutex::new(Some(handle)),
+        }
+    }
+
+    /// Stops the flush thread after draining the queue (called on app exit and from `Drop`).
+    pub fn shutdown_flush(&self) {
+        let tx = self
+            .shutdown_tx
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
+        if let Ok(mut g) = self.flush_join.lock() {
+            if let Some(h) = g.take() {
+                let _ = h.join();
+            }
+        }
+    }
 }
 
 impl Default for RatingsState {
     fn default() -> Self {
-        Self {
-            inner: Mutex::new(None),
-        }
+        Self::new()
+    }
+}
+
+impl Drop for RatingsState {
+    fn drop(&mut self) {
+        self.shutdown_flush();
     }
 }
 
@@ -224,21 +405,12 @@ pub fn set_rating_inner(state: &RatingsState, args: SetRatingArgs) -> Result<(),
         return Err(format!("Not an image file: {name}"));
     }
     let rel = rel_path_from_root(&root_canon, &file)?;
-
-    state.with_conn_at_root(&root_canon, |conn| {
-        if args.stars == 0 {
-            conn.execute("DELETE FROM ratings WHERE rel_path = ?1", [&rel])
-                .map_err(|e| e.to_string())?;
-        } else {
-            let t = now_ms();
-            conn.execute(
-                "INSERT OR REPLACE INTO ratings (rel_path, stars, updated_at) VALUES (?1, ?2, ?3)",
-                rusqlite::params![rel, args.stars as i64, t],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    })
+    let root_key = root_canon.to_string_lossy().to_string();
+    state
+        .dirty_tx
+        .try_send((root_key, rel, args.stars))
+        .map_err(|_| "ratings queue disconnected".to_string())?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -255,7 +427,12 @@ pub fn set_rating(state: State<'_, RatingsState>, args: SetRatingArgs) -> Result
 mod tests {
     use super::*;
     use std::fs;
+    use std::time::Duration;
     use tempfile::tempdir;
+
+    fn wait_for_flush() {
+        std::thread::sleep(Duration::from_millis(400));
+    }
 
     #[test]
     fn rel_path_nested() {
@@ -301,6 +478,7 @@ mod tests {
             },
         )
         .unwrap();
+        wait_for_flush();
         let rows = get_ratings_inner(
             &state,
             GetRatingsArgs {
@@ -339,6 +517,7 @@ mod tests {
             },
         )
         .unwrap();
+        wait_for_flush();
         let rows = get_ratings_inner(
             &state,
             GetRatingsArgs {
@@ -367,6 +546,7 @@ mod tests {
             },
         )
         .unwrap();
+        wait_for_flush();
         let rows = get_ratings_inner(
             &state,
             GetRatingsArgs {
@@ -409,6 +589,7 @@ mod tests {
             },
         )
         .unwrap();
+        wait_for_flush();
         let rows1 = get_ratings_inner(
             &state,
             GetRatingsArgs {

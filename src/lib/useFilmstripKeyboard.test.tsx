@@ -1,5 +1,5 @@
 import { renderHook } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   useFilmstripKeyboard,
   type FilmstripKeyboardSnapshot,
@@ -11,7 +11,7 @@ const baseSnapshot = (): FilmstripKeyboardSnapshot => ({
   libraryRoot: "/lib",
   imagePaths: ["/a", "/b", "/c"],
   selectedPath: "/a",
-  ratingByPath: {},
+  ratingMapRef: { current: new Map<string, number>() },
 });
 
 describe("useFilmstripKeyboard", () => {

@@ -21,7 +21,7 @@ import {
   withSelectedPreviewConcurrency,
 } from "../lib/previewLimiter";
 import { sortPathsByThumbPriority } from "../lib/thumbPriorityOrder";
-import { THUMBNAIL_MAX_CONCURRENT, withThumbnailConcurrency } from "../lib/thumbnailLimiter";
+import { withThumbnailConcurrency } from "../lib/thumbnailLimiter";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { useNavigationHeat } from "../lib/useNavigationHeat";
 import {
@@ -32,8 +32,55 @@ import type { FsEntry } from "../types";
 
 type RatingRow = { path: string; stars: number };
 
+/** Temporary: matches `thumbnail::ThumbnailDebugTiming` / `ThumbnailDebugInfo` from `debug_single_file`. */
+type ThumbnailDebugTiming = {
+  cache_key_generation_ms: number
+  cache_existence_check_ms: number
+  touch_resident_ms: number
+  total_rust_ms: number
+  note: string
+}
+
+type ThumbnailDebugInfo = {
+  file_size_bytes: number
+  soi_markers_found: number
+  soi_offsets: number[]
+  best_offset: number | null
+  embedded_jpeg_size_bytes: number | null
+  decoded_width: number | null
+  decoded_height: number | null
+  scale_factor_used: string
+  final_thumbnail_width: number | null
+  final_thumbnail_height: number | null
+  cache_hit: boolean
+  fallback_triggered: boolean
+  total_duration_ms: number
+  timing: ThumbnailDebugTiming
+}
+
 /** Settled selection before loading bounded preview (~1920px) so rapid arrow keys skip decode work. */
 const SETTLE_PREVIEW_MS = 400;
+
+/** Persistent workers pull the next path as soon as the previous `ensure_thumbnail` finishes (no wave gaps). */
+async function drainWithConcurrency(
+  items: string[],
+  concurrency: number,
+  fn: (item: string) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let index = 0;
+
+  async function worker() {
+    while (index < items.length) {
+      const i = index++;
+      await fn(items[i]);
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.max(1, concurrency) }, worker),
+  );
+}
 
 /**
  * Invokes `ensure_preview` only — callers must wrap with `withSelectedPreviewConcurrency`
@@ -213,16 +260,18 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
   const [entries, setEntries] = useState<FsEntry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
-  const [thumbByPath, setThumbByPath] = useState<Record<string, string>>({});
+  const thumbMapRef = useRef(new Map<string, string>());
+  const [thumbVersion, setThumbVersion] = useState(0);
   /** Paths where `ensure_thumbnail` failed — counts toward “thumb phase done”. */
-  const [thumbFailedByPath, setThumbFailedByPath] = useState<Record<string, true>>({});
+  const thumbFailedMapRef = useRef(new Map<string, true>());
+  const [thumbFailedVersion, setThumbFailedVersion] = useState(0);
   /** Full-res viewer URLs per path (bounded ~1920px Rust JPEG). */
-  const [previewUrlByPath, setPreviewUrlByPath] = useState<Record<string, string>>({});
+  const previewUrlMapRef = useRef(new Map<string, string>());
+  const [previewUrlVersion, setPreviewUrlVersion] = useState(0);
   /** Last resort: load original via asset protocol when bounded preview fails (rare). */
   const [fullFallbackPath, setFullFallbackPath] = useState<string | null>(null);
-  const [ratingByPath, setRatingByPath] = useState<Record<string, number>>({});
-  const ratingByPathRef = useRef(ratingByPath);
-  ratingByPathRef.current = ratingByPath;
+  const ratingMapRef = useRef(new Map<string, number>());
+  const [ratingVersion, setRatingVersion] = useState(0);
   /** Paths with a `set_rating` in flight — `get_ratings` must not clobber optimistic stars. */
   const pendingRatingWritesRef = useRef<Set<string>>(new Set());
   const keyboardSnapshotRef = useRef<FilmstripKeyboardSnapshot>({
@@ -231,7 +280,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     libraryRoot: null,
     imagePaths: [],
     selectedPath: null,
-    ratingByPath: {},
+    ratingMapRef,
   });
   /** Sharp preview layer finished decoding (on top of filmstrip thumb underlay). */
   const [sharpPreviewReady, setSharpPreviewReady] = useState(false);
@@ -241,22 +290,16 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
   const isHotRef = useRef(isHot);
   isHotRef.current = isHot;
 
-  /** Thumb wave order follows selection but must not restart the worker on each arrow key. */
+  /** Thumb priority order follows selection but must not restart the worker on each arrow key. */
   const selectedPathForThumbPriorityRef = useRef(selectedPath);
   selectedPathForThumbPriorityRef.current = selectedPath;
 
   const registerThumb = useCallback((path: string, url: string) => {
-    setThumbByPath((prev) => (prev[path] === url ? prev : { ...prev, [path]: url }));
+    const map = thumbMapRef.current;
+    if (map.get(path) === url) return;
+    map.set(path, url);
+    setThumbVersion((v) => v + 1);
   }, []);
-
-  const thumbRef = useRef(thumbByPath);
-  thumbRef.current = thumbByPath;
-
-  const thumbFailedRef = useRef(thumbFailedByPath);
-  thumbFailedRef.current = thumbFailedByPath;
-
-  const previewUrlRef = useRef(previewUrlByPath);
-  previewUrlRef.current = previewUrlByPath;
 
   /** Avoid stacking duplicate `ensure_preview` calls for the same path (e.g. hover churn). */
   const prefetchingPreviewRef = useRef<Set<string>>(new Set());
@@ -274,7 +317,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
   const prefetchPreviewIfNeeded = useCallback((path: string) => {
     if (!thumbPhaseCompleteRef.current) return;
     if (isHotRef.current) return;
-    if (previewUrlRef.current[path]) return;
+    if (previewUrlMapRef.current.has(path)) return;
     if (prefetchingPreviewRef.current.has(path)) return;
     prefetchingPreviewRef.current.add(path);
     const folderSnapshot = folderPathRef.current;
@@ -289,9 +332,9 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
           () => ensurePreviewForMain(path),
         );
         if (folderPathRef.current !== folderSnapshot) return;
-        setPreviewUrlByPath((prev) =>
-          prev[path] ? prev : { ...prev, [path]: url },
-        );
+        if (previewUrlMapRef.current.has(path)) return;
+        previewUrlMapRef.current.set(path, url);
+        setPreviewUrlVersion((v) => v + 1);
       } catch {
         /* hover prefetch is best-effort */
       } finally {
@@ -306,11 +349,15 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
       setEntries(null);
       setError(null);
       setSelectedPath(null);
-      setThumbByPath({});
-      setThumbFailedByPath({});
-      setPreviewUrlByPath({});
+      thumbMapRef.current.clear();
+      thumbFailedMapRef.current.clear();
+      previewUrlMapRef.current.clear();
+      ratingMapRef.current.clear();
+      setThumbVersion((v) => v + 1);
+      setThumbFailedVersion((v) => v + 1);
+      setPreviewUrlVersion((v) => v + 1);
+      setRatingVersion((v) => v + 1);
       setFullFallbackPath(null);
-      setRatingByPath({});
       setOtherFilesListHidden(false);
       prefetchingPreviewRef.current.clear();
       return;
@@ -319,11 +366,15 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     resetMediaFolderThumbProgress();
     setEntries(null);
     setError(null);
-    setThumbByPath({});
-    setThumbFailedByPath({});
-    setPreviewUrlByPath({});
+    thumbMapRef.current.clear();
+    thumbFailedMapRef.current.clear();
+    previewUrlMapRef.current.clear();
+    ratingMapRef.current.clear();
+    setThumbVersion((v) => v + 1);
+    setThumbFailedVersion((v) => v + 1);
+    setPreviewUrlVersion((v) => v + 1);
+    setRatingVersion((v) => v + 1);
     setFullFallbackPath(null);
-    setRatingByPath({});
     setOtherFilesListHidden(false);
     prefetchingPreviewRef.current.clear();
     void (async () => {
@@ -357,11 +408,14 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
       .map((i) => i.path);
   }, [entries]);
 
-  const thumbPhaseComplete =
-    images.length > 0 &&
-    images.every(
-      (i) => Boolean(thumbByPath[i.path]) || Boolean(thumbFailedByPath[i.path]),
+  const thumbPhaseComplete = useMemo(() => {
+    if (images.length === 0) return false;
+    const thumbs = thumbMapRef.current;
+    const failed = thumbFailedMapRef.current;
+    return images.every(
+      (i) => thumbs.has(i.path) || failed.has(i.path),
     );
+  }, [images, thumbVersion, thumbFailedVersion]);
 
   thumbPhaseCompleteRef.current = thumbPhaseComplete;
 
@@ -376,15 +430,17 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
       .filter((e) => !e.isDirectory)
       .filter((f) => isImageFilename(f.name));
     const ready = imgs.filter(
-      (i) => thumbByPath[i.path] || thumbFailedByPath[i.path],
+      (i) =>
+        thumbMapRef.current.has(i.path) || thumbFailedMapRef.current.has(i.path),
     ).length;
     setMediaFolderThumbProgress({ total: imgs.length, ready });
-  }, [folderPath, entries, thumbByPath, thumbFailedByPath]);
+  }, [folderPath, entries, thumbVersion, thumbFailedVersion]);
 
   useEffect(() => {
     if (!libraryRoot || entries === null) {
       if (!libraryRoot) {
-        setRatingByPath({});
+        ratingMapRef.current.clear();
+        setRatingVersion((v) => v + 1);
       }
       return;
     }
@@ -392,7 +448,8 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
       .filter((e) => !e.isDirectory)
       .filter((f) => isImageFilename(f.name));
     if (imgs.length === 0) {
-      setRatingByPath({});
+      ratingMapRef.current.clear();
+      setRatingVersion((v) => v + 1);
       return;
     }
     let cancelled = false;
@@ -406,18 +463,16 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
         });
         if (cancelled) return;
         // Merge server rows; never overwrite a path mid–optimistic write (stale batch).
-        setRatingByPath((prev) => {
-          const next = { ...prev };
-          for (const r of rows) {
-            if (pendingRatingWritesRef.current.has(r.path)) continue;
-            next[r.path] = r.stars;
-          }
-          return next;
-        });
+        for (const r of rows) {
+          if (pendingRatingWritesRef.current.has(r.path)) continue;
+          ratingMapRef.current.set(r.path, r.stars);
+        }
+        setRatingVersion((v) => v + 1);
       } catch (err) {
         console.error(err);
         if (!cancelled) {
-          setRatingByPath({});
+          ratingMapRef.current.clear();
+          setRatingVersion((v) => v + 1);
         }
       }
     })();
@@ -429,9 +484,10 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
   const applyRating = useCallback(
     async (imagePath: string, stars: number): Promise<boolean> => {
       if (!libraryRoot) return false;
-      const prev = ratingByPathRef.current[imagePath] ?? 0;
+      const prev = ratingMapRef.current.get(imagePath) ?? 0;
       pendingRatingWritesRef.current.add(imagePath);
-      setRatingByPath((map) => ({ ...map, [imagePath]: stars }));
+      ratingMapRef.current.set(imagePath, stars);
+      setRatingVersion((v) => v + 1);
       try {
         await invoke("set_rating", {
           args: {
@@ -443,7 +499,8 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
         return true;
       } catch (e) {
         console.error(e);
-        setRatingByPath((map) => ({ ...map, [imagePath]: prev }));
+        ratingMapRef.current.set(imagePath, prev);
+        setRatingVersion((v) => v + 1);
         return false;
       } finally {
         pendingRatingWritesRef.current.delete(imagePath);
@@ -462,6 +519,55 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
   const handleSelectFilmstrip = useCallback((path: string) => {
     setSelectedPath(path);
   }, []);
+
+  const handleDebugSingleFile = useCallback(() => {
+    if (!selectedPath) return;
+    void (async () => {
+      const tStart = performance.now();
+      try {
+        const tInvoke = performance.now();
+        const result = await invoke<ThumbnailDebugInfo>("debug_single_file", {
+          path: selectedPath,
+        });
+        const invokeRoundTripMs = performance.now() - tInvoke;
+
+        let thumbUrl: string | null =
+          thumbMapRef.current.get(selectedPath) ?? null;
+        if (!thumbUrl) {
+          const cachedPath = await invoke<string>("ensure_thumbnail", {
+            path: selectedPath,
+          });
+          thumbUrl = convertFileSrc(cachedPath);
+        }
+
+        const tImg = performance.now();
+        await new Promise<void>((resolve, reject) => {
+          const img = new Image();
+          img.onload = () => resolve();
+          img.onerror = () =>
+            reject(new Error("Debug thumb image failed to load"));
+          img.src = thumbUrl;
+        });
+        const imgOnloadMs = performance.now() - tImg;
+        const totalPerceivedMs = performance.now() - tStart;
+
+        console.log(JSON.stringify(result, null, 2));
+        console.log(
+          JSON.stringify(
+            {
+              invoke_round_trip_ms: invokeRoundTripMs,
+              img_onload_ms: imgOnloadMs,
+              total_perceived_ms: totalPerceivedMs,
+            },
+            null,
+            2,
+          ),
+        );
+      } catch (e) {
+        console.error(e);
+      }
+    })();
+  }, [selectedPath]);
 
   useFilmstripKeyboard({
     snapshotRef: keyboardSnapshotRef,
@@ -484,43 +590,45 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     });
   }, [entries]);
 
-  /** Center-out waves of `ensure_thumbnail` until every image has a thumb or failure. */
+  /** Center-out priority, constant-concurrency drain of `ensure_thumbnail` until every image has a thumb or failure. */
   useEffect(() => {
     if (!folderPath || entries === null || imagePaths.length === 0) return;
     let cancelled = false;
     const run = async () => {
-      while (!cancelled) {
-        const pending = imagePaths.filter(
-          (p) => !thumbRef.current[p] && !thumbFailedRef.current[p],
-        );
-        if (pending.length === 0) return;
-        const ordered = sortPathsByThumbPriority(
-          pending,
-          selectedPathForThumbPriorityRef.current,
-        );
-        const wave = ordered.slice(0, THUMBNAIL_MAX_CONCURRENT);
-        await Promise.all(
-          wave.map(async (path) => {
-            if (cancelled) return;
-            try {
-              const cached = await withThumbnailConcurrency(() =>
-                invoke<string>("ensure_thumbnail", { path }),
-              );
-              if (cancelled) return;
-              const url = convertFileSrc(cached);
-              registerThumb(path, url);
-              thumbRef.current = { ...thumbRef.current, [path]: url };
-            } catch {
-              if (!cancelled) {
-                setThumbFailedByPath((prev) =>
-                  prev[path] ? prev : { ...prev, [path]: true },
-                );
-                thumbFailedRef.current = { ...thumbFailedRef.current, [path]: true };
-              }
+      const pending = imagePaths.filter(
+        (p) =>
+          !thumbMapRef.current.has(p) && !thumbFailedMapRef.current.has(p),
+      );
+      if (pending.length === 0) return;
+      const ordered = sortPathsByThumbPriority(
+        pending,
+        selectedPathForThumbPriorityRef.current,
+      );
+      const cpus =
+        typeof navigator !== "undefined" &&
+        typeof navigator.hardwareConcurrency === "number" &&
+        navigator.hardwareConcurrency > 0
+          ? navigator.hardwareConcurrency
+          : 8;
+      const concurrency = Math.min(cpus * 2, 32);
+      await drainWithConcurrency(ordered, concurrency, async (path) => {
+        if (cancelled) return;
+        try {
+          const cached = await withThumbnailConcurrency(() =>
+            invoke<string>("ensure_thumbnail", { path }),
+          );
+          if (cancelled) return;
+          const url = convertFileSrc(cached);
+          registerThumb(path, url);
+        } catch {
+          if (!cancelled) {
+            if (!thumbFailedMapRef.current.has(path)) {
+              thumbFailedMapRef.current.set(path, true);
+              setThumbFailedVersion((v) => v + 1);
             }
-          }),
-        );
-      }
+          }
+        }
+      });
     };
     void run();
     return () => {
@@ -538,7 +646,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
   useEffect(() => {
     if (!debouncedSelectedPath) return;
     if (debouncedSelectedPath !== selectedPath) return;
-    if (previewUrlRef.current[debouncedSelectedPath]) return;
+    if (previewUrlMapRef.current.has(debouncedSelectedPath)) return;
     const folderSnapshot = folderPathRef.current;
     if (!folderSnapshot) return;
     let cancelled = false;
@@ -551,9 +659,9 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
         );
         if (cancelled) return;
         if (folderPathRef.current !== folderSnapshot) return;
-        setPreviewUrlByPath((prev) =>
-          prev[path] === url ? prev : { ...prev, [path]: url },
-        );
+        if (previewUrlMapRef.current.get(path) === url) return;
+        previewUrlMapRef.current.set(path, url);
+        setPreviewUrlVersion((v) => v + 1);
       } catch {
         if (!cancelled && folderPathRef.current === folderSnapshot) {
           setFullFallbackPath(path);
@@ -583,8 +691,11 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     libraryRoot,
     imagePaths: images.map((i) => i.path),
     selectedPath,
-    ratingByPath,
+    ratingMapRef,
   };
+
+  void ratingVersion;
+  void previewUrlVersion;
 
   const selectedImage =
     selectedPath !== null
@@ -592,10 +703,12 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
       : null;
 
   /** Low-res underlay from `ensure_thumbnail`; sharp layer is full-res bounded decode or rare full-file fallback. */
-  const previewThumbUrl = selectedPath ? thumbByPath[selectedPath] : null;
+  const previewThumbUrl = selectedPath
+    ? thumbMapRef.current.get(selectedPath) ?? null
+    : null;
   const previewSharpUrl =
-    selectedPath && previewUrlByPath[selectedPath]
-      ? previewUrlByPath[selectedPath]
+    selectedPath && previewUrlMapRef.current.has(selectedPath)
+      ? previewUrlMapRef.current.get(selectedPath)!
       : selectedPath &&
           fullFallbackPath === selectedPath &&
           selectedImage
@@ -655,6 +768,16 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
               Hide other files list
             </button>
           )
+        ) : null}
+        {selectedPath ? (
+          <button
+            type="button"
+            className="rounded border border-amber-400/80 bg-amber-50 px-2 py-0.5 font-mono text-xs text-amber-950 hover:bg-amber-100 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-100 dark:hover:bg-amber-900/60"
+            onClick={handleDebugSingleFile}
+            aria-label="Temporary: log thumbnail pipeline debug JSON for selected file"
+          >
+            Debug single file
+          </button>
         ) : null}
       </header>
 
@@ -717,13 +840,13 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
                   path={f.path}
                   name={f.name}
                   selected={f.path === selectedPath}
-                  stars={ratingByPath[f.path] ?? 0}
+                  stars={ratingMapRef.current.get(f.path) ?? 0}
                   onSelectPath={handleSelectFilmstrip}
                   onRateStar={handleRateStar}
                   onThumbReady={registerThumb}
                   onPrefetchPreview={prefetchPreviewIfNeeded}
-                  prefetchedUrl={thumbByPath[f.path] ?? null}
-                  thumbFailed={Boolean(thumbFailedByPath[f.path])}
+                  prefetchedUrl={thumbMapRef.current.get(f.path) ?? null}
+                  thumbFailed={thumbFailedMapRef.current.has(f.path)}
                 />
               ))}
             </ul>

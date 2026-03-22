@@ -19,7 +19,8 @@ export type FilmstripKeyboardSnapshot = {
   libraryRoot: string | null;
   imagePaths: string[];
   selectedPath: string | null;
-  ratingByPath: Record<string, number>;
+  /** Live ratings map; read `.current.get(path)` in handlers (never copy into Records). */
+  ratingMapRef: MutableRefObject<Map<string, number>>;
 };
 
 function shortcutsInactive(s: FilmstripKeyboardSnapshot): boolean {
@@ -123,7 +124,7 @@ export function useFilmstripKeyboard(options: {
       const path = s.selectedPath;
       if (!path) return;
 
-      const current = s.ratingByPath[path] ?? 0;
+      const current = s.ratingMapRef.current.get(path) ?? 0;
       const stars =
         keyRating === 0 ? 0 : resolveToggleRating(current, keyRating);
       e.preventDefault();
