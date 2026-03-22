@@ -75,6 +75,44 @@ describe("FileList", () => {
     expect(screen.getByText(/1 other file/)).toBeInTheDocument();
   });
 
+  it("lets the user hide the other files list and show it again", async () => {
+    const user = userEvent.setup();
+    vi.mocked(tauri.invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "list_directory") {
+        return [
+          { name: "a.jpg", path: "/tmp/a.jpg", isDirectory: false },
+          { name: "notes.txt", path: "/tmp/notes.txt", isDirectory: false },
+        ];
+      }
+      if (cmd === "ensure_thumbnail") {
+        return "/cache/a.jpg";
+      }
+      if (cmd === "ensure_preview") {
+        return "/cache/preview.jpg";
+      }
+      if (cmd === "get_ratings") {
+        return [];
+      }
+      throw new Error(`unexpected invoke: ${cmd}`);
+    });
+
+    render(<FileList folderPath="/tmp" libraryRoot="/tmp" />);
+
+    await waitFor(() => {
+      expect(screen.getByText("notes.txt")).toBeInTheDocument();
+    });
+
+    await user.click(
+      screen.getByRole("button", { name: /hide other files list/i }),
+    );
+    expect(screen.queryByText("notes.txt")).not.toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: /show other files list/i }),
+    );
+    expect(screen.getByText("notes.txt")).toBeInTheDocument();
+  });
+
   it("shows an error message when invoke fails", async () => {
     vi.mocked(tauri.invoke).mockRejectedValue(new Error("Cannot read directory"));
 

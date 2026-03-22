@@ -253,6 +253,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
   });
   /** Sharp preview layer finished decoding (on top of 256px thumb). */
   const [sharpPreviewReady, setSharpPreviewReady] = useState(false);
+  const [otherFilesListHidden, setOtherFilesListHidden] = useState(false);
 
   const isHot = useNavigationHeat(selectedPath);
   const isHotRef = useRef(isHot);
@@ -270,6 +271,14 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
 
   /** Avoid stacking duplicate `ensure_preview` calls for the same path (e.g. hover churn). */
   const prefetchingPreviewRef = useRef<Set<string>>(new Set());
+
+  const handleHideOtherFilesList = useCallback(() => {
+    setOtherFilesListHidden(true);
+  }, []);
+
+  const handleShowOtherFilesList = useCallback(() => {
+    setOtherFilesListHidden(false);
+  }, []);
 
   const prefetchPreviewIfNeeded = useCallback((path: string) => {
     if (isHotRef.current) return;
@@ -299,6 +308,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
       setPreviewUrlByPath({});
       setFullFallbackPath(null);
       setRatingByPath({});
+      setOtherFilesListHidden(false);
       return;
     }
     let cancelled = false;
@@ -308,6 +318,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     setPreviewUrlByPath({});
     setFullFallbackPath(null);
     setRatingByPath({});
+    setOtherFilesListHidden(false);
     void (async () => {
       try {
         const list = await invoke<FsEntry[]>("list_directory", {
@@ -577,13 +588,34 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
-      <header className="shrink-0">
+      <header className="flex shrink-0 flex-wrap items-center gap-2">
         <span className="text-sm font-medium text-zinc-600 dark:text-zinc-400">
           {images.length} image{images.length === 1 ? "" : "s"}
           {other.length > 0
             ? ` · ${other.length} other file${other.length === 1 ? "" : "s"}`
             : ""}
         </span>
+        {other.length > 0 ? (
+          otherFilesListHidden ? (
+            <button
+              type="button"
+              className="rounded border border-zinc-300 bg-white px-2 py-0.5 text-sm text-zinc-800 hover:bg-zinc-50 dark:border-zinc-600 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800"
+              onClick={handleShowOtherFilesList}
+              aria-label="Show other files list"
+            >
+              Show other files list
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="rounded border border-zinc-300 bg-white px-2 py-0.5 text-sm text-zinc-800 hover:bg-zinc-50 dark:border-zinc-600 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800"
+              onClick={handleHideOtherFilesList}
+              aria-label="Hide other files list"
+            >
+              Hide other files list
+            </button>
+          )
+        ) : null}
       </header>
 
       <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden rounded-lg border border-zinc-200 bg-white shadow-sm dark:border-zinc-700 dark:bg-zinc-900/40">
@@ -658,8 +690,12 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
         ) : null}
       </div>
 
-      {other.length > 0 ? (
-        <ul className="m-0 max-h-40 shrink-0 list-none space-y-0.5 overflow-y-auto p-0">
+      {other.length > 0 && !otherFilesListHidden ? (
+        <ul
+          className="m-0 max-h-40 shrink-0 list-none space-y-0.5 overflow-y-auto p-0"
+          role="list"
+          aria-label="Non-image files in this folder"
+        >
           {other.map((f) => (
             <li
               key={f.path}
