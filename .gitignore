@@ -25,3 +25,5 @@ dist-ssr
 
 # Local git worktrees (superpowers:using-git-worktrees)
 .worktrees/
+/src-tauri/target
+/target
