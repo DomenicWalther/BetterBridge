@@ -12,13 +12,17 @@
 
 use crate::thumbnail_cache_index;
 
+use dashmap::DashMap;
+use exif::{In, Reader, Tag};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits, RgbImage};
 use memmap2::Mmap;
 use serde::Serialize;
 use std::cell::{Cell, RefCell};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
@@ -55,6 +59,9 @@ const PREVIEW_MAX: u32 = 1920;
 
 /// First bytes read to locate embedded JPEGs in RAW containers (Canon previews often sit within ~16–32 MiB).
 const RAW_EMBED_SCAN_BYTES: usize = 32 * 1024 * 1024;
+
+/// Bytes read from the start of a RAW for EXIF Model (tag 0x0110) before full embedded-JPEG discovery.
+const EXIF_PREFIX_BYTES: usize = 64 * 1024;
 
 /// Bumped when thumbnail semantics change (e.g. EXIF) so stale cache files are regenerated.
 const THUMB_CACHE_ALG: &str = "exif_orient_v4_raw_largest_embed_t512";
@@ -117,13 +124,60 @@ fn mmap_prefix_len(mmap: &Mmap, max: usize) -> usize {
 }
 
 /// Suffix from `start` capped by `max_len` (embedded JPEG after the scan prefix).
-fn mmap_suffix_slice(mmap: &Mmap, start: usize, max_len: usize) -> Option<&[u8]> {
-    let file_len = mmap.len();
+/// Suffix from `start` in an in-memory buffer (same bounds as the former mmap-only helper).
+fn suffix_slice(data: &[u8], start: usize, max_len: usize) -> Option<&[u8]> {
+    let file_len = data.len();
     if start >= file_len {
         return None;
     }
     let end = (start + max_len).min(file_len);
-    Some(&mmap[start..end])
+    Some(&data[start..end])
+}
+
+#[derive(Clone, Copy)]
+struct SoiCacheEntry {
+    soi_offset: usize,
+    jpeg_len: usize,
+}
+
+static SOI_MODEL_CACHE: OnceLock<DashMap<String, SoiCacheEntry>> = OnceLock::new();
+
+fn soi_model_cache() -> &'static DashMap<String, SoiCacheEntry> {
+    SOI_MODEL_CACHE.get_or_init(DashMap::new)
+}
+
+fn exif_model_from_prefix(prefix: &[u8]) -> Option<String> {
+    let mut cursor = Cursor::new(prefix);
+    let exif = Reader::new().read_from_container(&mut cursor).ok()?;
+    let field = exif.get_field(Tag::Model, In::PRIMARY)?;
+    Some(field.display_value().to_string())
+}
+
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+
+/// Test-only: counts bytes read for EXIF prefix + legacy mmap scan cap + fast-path window (RAW embed path only).
+#[cfg(test)]
+static RAW_EMBED_TEST_BYTES_READ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+fn raw_embed_test_reset_read_counter() {
+    RAW_EMBED_TEST_BYTES_READ.store(0, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn raw_embed_test_add_read(n: usize) {
+    RAW_EMBED_TEST_BYTES_READ.fetch_add(n as u64, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn raw_embed_test_total_read_bytes() -> u64 {
+    RAW_EMBED_TEST_BYTES_READ.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+fn reset_soi_model_cache_for_tests() {
+    soi_model_cache().clear();
 }
 
 fn is_raw_file(path: &Path) -> bool {
@@ -149,7 +203,7 @@ fn jpeg_dims_from_prefix(slice: &[u8]) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
-fn jpeg_dims_at_offset(mmap: &Mmap, prefix_len: usize, offset: usize) -> Option<(u32, u32)> {
+fn jpeg_dims_at_offset_in_buffer(data: &[u8], prefix_len: usize, offset: usize) -> Option<(u32, u32)> {
     if offset + 3 > prefix_len {
         return None;
     }
@@ -157,17 +211,18 @@ fn jpeg_dims_at_offset(mmap: &Mmap, prefix_len: usize, offset: usize) -> Option<
         if offset + len > prefix_len {
             break;
         }
-        let slice = &mmap[offset..offset + len];
+        let slice = &data[offset..offset + len];
         if let Some(d) = jpeg_dims_from_prefix(slice) {
             return Some(d);
         }
     }
-    let suffix = mmap_suffix_slice(mmap, offset, MAX_RAW_SUFFIX_READ_BYTES)?;
+    let suffix = suffix_slice(data, offset, MAX_RAW_SUFFIX_READ_BYTES)?;
     jpeg_dims_from_prefix(suffix)
 }
 
 fn best_embedded_jpeg_offset(mmap: &Mmap, prefix_len: usize) -> Option<usize> {
-    let prefix = &mmap[..prefix_len];
+    let data = &mmap[..];
+    let prefix = &data[..prefix_len];
     let mut best: Option<(u64, usize)> = None;
     for i in memchr::memchr_iter(0xFF, prefix) {
         if i + 3 > prefix.len() {
@@ -175,7 +230,7 @@ fn best_embedded_jpeg_offset(mmap: &Mmap, prefix_len: usize) -> Option<usize> {
         }
         if prefix[i + 1] == 0xD8 && prefix[i + 2] == 0xFF {
             let off = i;
-            let Some((w, h)) = jpeg_dims_at_offset(mmap, prefix_len, off) else {
+            let Some((w, h)) = jpeg_dims_at_offset_in_buffer(data, prefix_len, off) else {
                 continue;
             };
             let area = (w as u64) * (h as u64);
@@ -234,8 +289,8 @@ fn load_jpeg_bytes_via_turbojpeg_scaled(
 }
 
 /// Embedded JPEG decode at `offset`; returns TurboJPEG scale label and whether `image` crate fallback ran.
-fn decode_embedded_jpeg_at_offset(
-    mmap: &Mmap,
+fn decode_embedded_jpeg_at_offset_bytes(
+    data: &[u8],
     prefix_len: usize,
     offset: usize,
     pick_scale: fn(usize) -> ScalingFactor,
@@ -247,7 +302,7 @@ fn decode_embedded_jpeg_at_offset(
         if offset + len > prefix_len {
             break;
         }
-        let slice = &mmap[offset..offset + len];
+        let slice = &data[offset..offset + len];
 
         // Header-only check — cheap, same validator TurboJPEG uses internally
         if tj_read_header(slice).is_err() {
@@ -270,7 +325,7 @@ fn decode_embedded_jpeg_at_offset(
         // Don't try more lengths, the best candidate already failed
         break;
     }
-    let suffix = mmap_suffix_slice(mmap, offset, MAX_RAW_SUFFIX_READ_BYTES)?;
+    let suffix = suffix_slice(data, offset, MAX_RAW_SUFFIX_READ_BYTES)?;
     if let Some(img) = load_jpeg_bytes_via_turbojpeg_scaled(suffix, pick_scale) {
         let label = tj_read_header(suffix)
             .ok()
@@ -287,23 +342,106 @@ fn decode_embedded_jpeg_at_offset(
     Some((img, "image_crate_embed".to_string(), true))
 }
 
+fn decode_embedded_jpeg_at_offset(
+    mmap: &Mmap,
+    prefix_len: usize,
+    offset: usize,
+    pick_scale: fn(usize) -> ScalingFactor,
+) -> Option<(DynamicImage, String, bool)> {
+    decode_embedded_jpeg_at_offset_bytes(&mmap[..], prefix_len, offset, pick_scale)
+}
+
 /// Largest embedded JPEG by header area (avoids Canon’s tiny first thumbnail). TurboJPEG when possible.
 fn try_embedded_jpeg_best(path: &Path, for_preview: bool) -> Option<DynamicImage> {
     try_embedded_jpeg_best_debug(path, for_preview).map(|(img, _, _)| img)
+}
+
+fn try_embedded_jpeg_best_raw(
+    path: &Path,
+    pick_scale: fn(usize) -> ScalingFactor,
+) -> Option<(DynamicImage, String, bool)> {
+    let file_len = usize::try_from(fs::metadata(path).ok()?.len()).ok()?;
+    let mut exif_buf = vec![0u8; EXIF_PREFIX_BYTES];
+    let n = {
+        let mut f = fs::File::open(path).ok()?;
+        f.read(&mut exif_buf).ok()?
+    };
+    #[cfg(test)]
+    raw_embed_test_add_read(n);
+    exif_buf.truncate(n);
+    let model = exif_model_from_prefix(&exif_buf);
+
+    if let Some(ref m) = model {
+        if let Some(entry_ref) = soi_model_cache().get(m.as_str()) {
+            let entry = *entry_ref.value();
+            drop(entry_ref);
+            let window_start = entry.soi_offset.saturating_sub(4096);
+            if window_start < file_len && entry.soi_offset >= window_start {
+                let read_len = usize::min(
+                    file_len - window_start,
+                    (entry.soi_offset - window_start) + entry.jpeg_len + 8192,
+                );
+                if read_len > 0 {
+                    let mut window = vec![0u8; read_len];
+                    let read_ok = {
+                        let mut f = fs::File::open(path).ok()?;
+                        f.seek(SeekFrom::Start(window_start as u64)).ok()?;
+                        f.read_exact(&mut window).is_ok()
+                    };
+                    if read_ok {
+                        #[cfg(test)]
+                        raw_embed_test_add_read(read_len);
+                        let soi_in_buf = entry.soi_offset - window_start;
+                        if let Some(res) = decode_embedded_jpeg_at_offset_bytes(
+                            &window,
+                            window.len(),
+                            soi_in_buf,
+                            pick_scale,
+                        ) {
+                            eprintln!(
+                                "[soi_cache] hit model={} offset={} jpeg_len={}",
+                                m, entry.soi_offset, entry.jpeg_len
+                            );
+                            return Some(res);
+                        }
+                    }
+                }
+            }
+            soi_model_cache().remove(m.as_str());
+        } else {
+            eprintln!("[soi_cache] miss model={}", m);
+        }
+    }
+
+    let mmap = mmap_file(path)?;
+    let prefix_len = mmap_prefix_len(&mmap, RAW_EMBED_SCAN_BYTES);
+    #[cfg(test)]
+    raw_embed_test_add_read(prefix_len);
+    let offset = best_embedded_jpeg_offset(&mmap, prefix_len)?;
+    let result = decode_embedded_jpeg_at_offset(&mmap, prefix_len, offset, pick_scale)?;
+    if let Some(ref m) = model {
+        if let Some(jpeg_len) = embedded_jpeg_byte_len_from_offset(&mmap, offset) {
+            soi_model_cache().insert(m.clone(), SoiCacheEntry { soi_offset: offset, jpeg_len });
+        }
+    }
+    Some(result)
 }
 
 fn try_embedded_jpeg_best_debug(
     path: &Path,
     for_preview: bool,
 ) -> Option<(DynamicImage, String, bool)> {
-    let mmap = mmap_file(path)?;
-    let prefix_len = mmap_prefix_len(&mmap, RAW_EMBED_SCAN_BYTES);
-    let offset = best_embedded_jpeg_offset(&mmap, prefix_len)?;
     let pick_scale = if for_preview {
         jpeg_scale_for_preview
     } else {
         jpeg_scale_for_thumbnail
     };
+    if is_raw_file(path) {
+        return try_embedded_jpeg_best_raw(path, pick_scale);
+    }
+    let mmap = mmap_file(path)?;
+    let prefix_len = mmap_prefix_len(&mmap, RAW_EMBED_SCAN_BYTES);
+    let offset = best_embedded_jpeg_offset(&mmap, prefix_len)?;
     decode_embedded_jpeg_at_offset(&mmap, prefix_len, offset, pick_scale)
 }
 
@@ -1000,6 +1138,83 @@ mod tests {
             "expected large embed (~500px wide), got {}x{}",
             img.width(),
             img.height()
+        );
+    }
+
+    /// Minimal little-endian TIFF IFD0 with tag 0x0110 (Model) only — enough for `kamadak-exif` prefix scan.
+    fn minimal_tiff_with_model(model: &str) -> Vec<u8> {
+        let model_bytes = model.as_bytes();
+        let n = model_bytes.len() + 1;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x0110u16.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&(n as u32).to_le_bytes());
+        let str_off = 8 + 2 + 12 + 4;
+        out.extend_from_slice(&(str_off as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        debug_assert_eq!(out.len(), str_off);
+        out.extend_from_slice(model_bytes);
+        out.push(0);
+        out
+    }
+
+    fn write_fake_cr2_with_exif_model(dir: &Path, model: &str, pad_tail: u8, filename: &str) -> PathBuf {
+        let mut blob = minimal_tiff_with_model(model);
+        blob.resize(128, 0);
+        if pad_tail != 0 {
+            blob[127] = pad_tail;
+        }
+        let small_path = dir.join("thumb.jpg");
+        let large_path = dir.join("preview.jpg");
+        let small = RgbImage::from_pixel(40, 40, Rgb([1, 2, 3]));
+        let large = RgbImage::from_pixel(500, 300, Rgb([9, 8, 7]));
+        small.save(&small_path).unwrap();
+        large.save(&large_path).unwrap();
+        blob.extend(fs::read(&small_path).unwrap());
+        blob.extend(fs::read(&large_path).unwrap());
+        // Pad past 32 MiB so legacy mmap scan counts `RAW_EMBED_SCAN_BYTES` while the fast path reads a small window only.
+        const PAD: usize = 33 * 1024 * 1024;
+        blob.resize(blob.len() + PAD, 0);
+        let path = dir.join(filename);
+        fs::write(&path, &blob).unwrap();
+        path
+    }
+
+    #[test]
+    fn soi_model_cache_warm_second_read_fewer_bytes_than_embed_scan_cap() {
+        let _guard = CACHE_ENV_LOCK.lock().unwrap();
+        reset_soi_model_cache_for_tests();
+        raw_embed_test_reset_read_counter();
+
+        const MODEL: &str = "bbtestmodel";
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = write_fake_cr2_with_exif_model(dir.path(), MODEL, 0, "a.cr2");
+        let path_b = write_fake_cr2_with_exif_model(dir.path(), MODEL, 7, "b.cr2");
+
+        let blob_a = fs::read(&path_a).unwrap();
+        assert!(
+            exif_model_from_prefix(&blob_a[..blob_a.len().min(super::EXIF_PREFIX_BYTES)]).is_some(),
+            "fixture must expose EXIF Model in prefix"
+        );
+
+        let _ = try_embedded_jpeg_best_debug(path_a.as_path(), false).expect("first raw decodes");
+        let bytes_after_first = raw_embed_test_total_read_bytes();
+
+        raw_embed_test_reset_read_counter();
+        let _ = try_embedded_jpeg_best_debug(path_b.as_path(), false).expect("second raw decodes");
+        let bytes_after_second = raw_embed_test_total_read_bytes();
+
+        assert!(
+            bytes_after_second < RAW_EMBED_SCAN_BYTES as u64,
+            "expected fast path read < {RAW_EMBED_SCAN_BYTES}, got {bytes_after_second}"
+        );
+        assert!(
+            bytes_after_second < bytes_after_first,
+            "expected cache hit to read fewer bytes than cold path: {bytes_after_second} < {bytes_after_first}"
         );
     }
 

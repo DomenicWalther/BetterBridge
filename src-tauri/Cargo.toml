@@ -43,6 +43,8 @@ crossbeam-channel = "0.5"
 # Requires libjpeg-turbo (e.g. `libjpeg-turbo` / `turbojpeg` package on Arch/CachyOS).
 turbojpeg = { version = "1.4", default-features = false, features = ["pkg-config", "image"] }
 rayon = "1.10"
+dashmap = "6"
+kamadak-exif = "0.5"
 
 [dev-dependencies]
 tempfile = "3"
