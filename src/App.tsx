@@ -1,14 +1,55 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { FolderTree } from "./components/FolderTree";
 import { FileList } from "./components/FileList";
+import { LibrarySwitcher } from "./components/LibrarySwitcher";
+import { pushMru, recentRootsBelowCurrent } from "./lib/mruPaths";
+import {
+  loadRecentRoots,
+  saveRecentRoots,
+} from "./lib/recentLibraryRootsStore";
 
 function App() {
   const [rootPath, setRootPath] = useState<string | null>(null);
   const [selectedFolderPath, setSelectedFolderPath] = useState<string | null>(
     null,
   );
+  const [recentRoots, setRecentRoots] = useState<string[]>([]);
+  const [libraryError, setLibraryError] = useState<string | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+
+  useEffect(() => {
+    void loadRecentRoots()
+      .then(setRecentRoots)
+      .catch(() => setRecentRoots([]));
+  }, []);
+
+  useEffect(() => {
+    if (!libraryError) return;
+    const t = window.setTimeout(() => setLibraryError(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [libraryError]);
+
+  const applyLibraryRoot = useCallback(async (path: string) => {
+    try {
+      await invoke("list_directory", { path });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setLibraryError(msg);
+      return;
+    }
+    setRootPath(path);
+    setSelectedFolderPath(path);
+    setLibraryError(null);
+    setRecentRoots((prev) => {
+      const next = pushMru(prev, path, 15);
+      void saveRecentRoots(next).catch(() => {
+        /* disk write failed; in-memory state still updated */
+      });
+      return next;
+    });
+  }, []);
 
   const pickFolder = useCallback(async () => {
     const dir = await open({
@@ -17,9 +58,8 @@ function App() {
       title: "Open folder",
     });
     if (dir === null || Array.isArray(dir)) return;
-    setRootPath(dir);
-    setSelectedFolderPath(dir);
-  }, []);
+    await applyLibraryRoot(dir);
+  }, [applyLibraryRoot]);
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-zinc-200 text-zinc-950 dark:bg-zinc-950 dark:text-zinc-100">
@@ -52,6 +92,16 @@ function App() {
           aria-label="Folder tree"
           aria-hidden={sidebarCollapsed}
         >
+          <LibrarySwitcher
+            currentRoot={rootPath}
+            recentBelow={recentRootsBelowCurrent(recentRoots, rootPath)}
+            onSelectRecent={(p) => void applyLibraryRoot(p)}
+            errorMessage={libraryError}
+          />
+          <div
+            className="shrink-0 border-b border-zinc-300 dark:border-zinc-700"
+            aria-hidden
+          />
           <FolderTree
             rootPath={rootPath}
             selectedFolderPath={selectedFolderPath}
