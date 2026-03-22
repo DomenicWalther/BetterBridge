@@ -1136,13 +1136,22 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
   useEffect(() => {
     if (entries === null || isHot) return;
     if (!thumbPhaseComplete) return;
+    /** Avoid prefetch storm when `isHot` goes cold ~280ms before debounced selection settles (~400ms). */
+    if (primaryPathForSingle !== debouncedSelectedPath) return;
     const imgs = entries
       .filter((e) => !e.isDirectory)
       .filter((f) => isImageFilename(f.name));
     for (const f of imgs) {
       prefetchPreviewIfNeeded(f.path);
     }
-  }, [entries, isHot, prefetchPreviewIfNeeded, thumbPhaseComplete]);
+  }, [
+    entries,
+    isHot,
+    prefetchPreviewIfNeeded,
+    thumbPhaseComplete,
+    primaryPathForSingle,
+    debouncedSelectedPath,
+  ]);
 
   keyboardSnapshotRef.current = {
     folderPath,
