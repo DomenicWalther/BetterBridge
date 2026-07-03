@@ -3,6 +3,7 @@
 export {
   getThumbnailConcurrencySnapshot,
   subscribeThumbnailConcurrency,
+  THUMB_LANE_MAX_CONCURRENT,
   THUMBNAIL_MAX_CONCURRENT,
   withThumbnailConcurrency,
 } from "./mediaWorkLimiter";

@@ -13,16 +13,14 @@
 use crate::thumbnail_cache_index;
 
 use dashmap::DashMap;
-use exif::{In, Reader, Tag};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits, RgbImage};
 use memmap2::Mmap;
 use serde::Serialize;
-use std::cell::{Cell, RefCell};
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::cell::RefCell;
+use std::io::{Read, Seek, SeekFrom};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
@@ -36,19 +34,6 @@ thread_local! {
         Decompressor::new().expect("turbojpeg init"),
     );
     static DECODE_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::new());
-    /// When true, [`load_jpeg_bytes_via_turbojpeg_scaled`] counts each `decompress` for diagnostics.
-    static COUNT_DECOMPRESS_IN_ENSURE_THUMB: Cell<bool> = Cell::new(false);
-}
-
-/// Temporary: turbojpeg `decompress` calls during the current [`ensure_thumbnail_sync_impl`] (reset per invocation).
-static ENSURE_THUMB_DECOMPRESS_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-struct EnsureThumbDecompressCountGuard;
-
-impl Drop for EnsureThumbDecompressCountGuard {
-    fn drop(&mut self) {
-        COUNT_DECOMPRESS_IN_ENSURE_THUMB.with(|c| c.set(false));
-    }
 }
 
 /// Longest edge for generated thumbnails (grid-friendly; ~2× prior 256 for sharper filmstrip on hidpi).
@@ -146,15 +131,168 @@ fn soi_model_cache() -> &'static DashMap<String, SoiCacheEntry> {
     SOI_MODEL_CACHE.get_or_init(DashMap::new)
 }
 
-fn exif_model_from_prefix(prefix: &[u8]) -> Option<String> {
-    let mut cursor = Cursor::new(prefix);
-    let exif = Reader::new().read_from_container(&mut cursor).ok()?;
-    let field = exif.get_field(Tag::Model, In::PRIMARY)?;
-    Some(field.display_value().to_string())
+/// Serializes cold full-file SOI scans. On folder open, dozens of jobs start with an empty
+/// model cache; without this, each would scan up to [`RAW_EMBED_SCAN_BYTES`] concurrently and
+/// saturate the disk. One job scans and populates the cache; waiters re-check and take the
+/// small-window fast path.
+static RAW_FULL_SCAN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Exact byte range of an embedded preview JPEG, read from TIFF IFD pointers.
+#[derive(Clone, Copy)]
+struct RawPreviewLoc {
+    offset: u64,
+    len: u64,
+}
+
+/// Preview candidates below this are camera index thumbnails (~160×120), not previews —
+/// fall back to the scan so we don't upscale a postage stamp.
+const MIN_IFD_PREVIEW_BYTES: u64 = 100 * 1024;
+
+/// What we pull out of a TIFF-based RAW's first IFD. All fields optional — a truncated
+/// prefix yields whatever entries were readable instead of failing the whole parse
+/// (kamadak-exif parses eagerly and errors out on real CR2s whose maker notes exceed
+/// the prefix; that must never disable this fast path).
+#[derive(Default)]
+struct TiffIfd0Summary {
+    strip_offset: Option<u64>,
+    strip_len: Option<u64>,
+    jif_offset: Option<u64>,
+    jif_len: Option<u64>,
+    orientation: Option<u16>,
+    model: Option<String>,
+}
+
+/// Minimal hand-rolled walk of IFD0 in a TIFF container (CR2, NEF, ARW, DNG share it).
+/// Reads only the entry table — no recursion into EXIF/maker-note IFDs.
+fn parse_tiff_ifd0(buf: &[u8]) -> Option<TiffIfd0Summary> {
+    if buf.len() < 8 {
+        return None;
+    }
+    let le = match &buf[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let rd16 = |o: usize| -> Option<u16> {
+        let b = buf.get(o..o + 2)?;
+        Some(if le {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        })
+    };
+    let rd32 = |o: usize| -> Option<u32> {
+        let b = buf.get(o..o + 4)?;
+        Some(if le {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        })
+    };
+    if rd16(2)? != 42 {
+        return None;
+    }
+    let ifd = rd32(4)? as usize;
+    let count = rd16(ifd)? as usize;
+    let mut sum = TiffIfd0Summary::default();
+    for i in 0..count {
+        let e = ifd + 2 + i * 12;
+        let (Some(tag), Some(typ), Some(cnt)) = (rd16(e), rd16(e + 2), rd32(e + 4)) else {
+            break; // entry table truncated — keep what we have
+        };
+        // Inline numeric value: SHORT(3) or LONG(4), count 1.
+        let num: Option<u64> = if cnt == 1 {
+            match typ {
+                3 => rd16(e + 8).map(u64::from),
+                4 => rd32(e + 8).map(u64::from),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match tag {
+            0x0111 => sum.strip_offset = num,
+            0x0117 => sum.strip_len = num,
+            0x0201 => sum.jif_offset = num,
+            0x0202 => sum.jif_len = num,
+            0x0112 => sum.orientation = num.and_then(|v| u16::try_from(v).ok()),
+            0x0110 if typ == 2 => {
+                // ASCII model: ≤4 bytes inline, else offset-addressed.
+                let n = cnt as usize;
+                let bytes = if n <= 4 {
+                    buf.get(e + 8..e + 8 + n)
+                } else {
+                    let off = rd32(e + 8)? as usize;
+                    buf.get(off..off + n)
+                };
+                if let Some(bytes) = bytes {
+                    let s = bytes
+                        .split(|&b| b == 0)
+                        .next()
+                        .map(|b| String::from_utf8_lossy(b).trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    sum.model = s;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(sum)
+}
+
+/// TIFF-based RAWs publish the preview JPEG's exact offset+length in IFD0 pointer tags
+/// (CR2: strips; ARW and others: JPEGInterchangeFormat) — no scan needed.
+fn raw_preview_loc_from_summary(sum: &TiffIfd0Summary, file_len: u64) -> Option<RawPreviewLoc> {
+    let candidates = [
+        (sum.strip_offset, sum.strip_len),
+        (sum.jif_offset, sum.jif_len),
+    ];
+    let mut best: Option<RawPreviewLoc> = None;
+    for (offset, len) in candidates {
+        let (Some(offset), Some(len)) = (offset, len) else {
+            continue;
+        };
+        if offset == 0 || len < MIN_IFD_PREVIEW_BYTES {
+            continue;
+        }
+        let Some(end) = offset.checked_add(len) else {
+            continue;
+        };
+        if end > file_len {
+            continue;
+        }
+        if best.map(|b| len > b.len).unwrap_or(true) {
+            best = Some(RawPreviewLoc { offset, len });
+        }
+    }
+    best
+}
+
+/// Reads exactly `loc` and decodes it as JPEG. Returns `None` (caller falls back to the
+/// scan path) when the range does not start with an SOI marker or fails to decode.
+fn decode_preview_at_known_range(
+    path: &Path,
+    loc: RawPreviewLoc,
+    pick_scale: fn(usize) -> ScalingFactor,
+) -> Option<(DynamicImage, String, bool)> {
+    let len = usize::try_from(loc.len).ok()?;
+    let mut buf = vec![0u8; len];
+    {
+        let mut f = fs::File::open(path).ok()?;
+        f.seek(SeekFrom::Start(loc.offset)).ok()?;
+        f.read_exact(&mut buf).ok()?;
+    }
+    #[cfg(test)]
+    raw_embed_test_add_read(len);
+    if buf.len() < 4 || buf[0] != 0xFF || buf[1] != 0xD8 {
+        return None;
+    }
+    let img = load_jpeg_bytes_via_turbojpeg_scaled(&buf, pick_scale)?;
+    Some((img, "ifd_preview".to_string(), false))
 }
 
 #[cfg(test)]
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Test-only: counts bytes read for EXIF prefix + legacy mmap scan cap + fast-path window (RAW embed path only).
 #[cfg(test)]
@@ -275,11 +413,6 @@ fn load_jpeg_bytes_via_turbojpeg_scaled(
                     height: h,
                     format: PixelFormat::RGB,
                 };
-                COUNT_DECOMPRESS_IN_ENSURE_THUMB.with(|flag| {
-                    if flag.get() {
-                        ENSURE_THUMB_DECOMPRESS_CALLS.fetch_add(1, Ordering::Relaxed);
-                    }
-                });
                 dec.decompress(data, image).ok()?;
             }
             let rgb = RgbImage::from_raw(ww, hh, buf[..need].to_vec())?;
@@ -356,11 +489,83 @@ fn try_embedded_jpeg_best(path: &Path, for_preview: bool) -> Option<DynamicImage
     try_embedded_jpeg_best_debug(path, for_preview).map(|(img, _, _)| img)
 }
 
+/// Small-window decode using the cached SOI offset for `model`. Removes the cache entry and
+/// returns `None` when the window read or decode fails (caller falls back to the full scan).
+fn soi_fast_path_decode(
+    path: &Path,
+    model: &str,
+    file_len: usize,
+    pick_scale: fn(usize) -> ScalingFactor,
+) -> Option<(DynamicImage, String, bool)> {
+    let entry = {
+        let entry_ref = soi_model_cache().get(model)?;
+        *entry_ref.value()
+    };
+    let window_start = entry.soi_offset.saturating_sub(4096);
+    if window_start < file_len {
+        let read_len = usize::min(
+            file_len - window_start,
+            (entry.soi_offset - window_start) + entry.jpeg_len + 8192,
+        );
+        if read_len > 0 {
+            let mut window = vec![0u8; read_len];
+            let read_ok = {
+                let mut f = fs::File::open(path).ok()?;
+                f.seek(SeekFrom::Start(window_start as u64)).ok()?;
+                f.read_exact(&mut window).is_ok()
+            };
+            if read_ok {
+                #[cfg(test)]
+                raw_embed_test_add_read(read_len);
+                let soi_in_buf = entry.soi_offset - window_start;
+                // Cheap pre-check: if no SOI at the cached offset, this file's layout
+                // differs — bail before the decode ladder chews on garbage bytes.
+                let soi_present = window.len() >= soi_in_buf + 2
+                    && window[soi_in_buf] == 0xFF
+                    && window[soi_in_buf + 1] == 0xD8;
+                if soi_present {
+                    if let Some(res) = decode_embedded_jpeg_at_offset_bytes(
+                        &window,
+                        window.len(),
+                        soi_in_buf,
+                        pick_scale,
+                    ) {
+                        return Some(res);
+                    }
+                }
+            }
+        }
+    }
+    soi_model_cache().remove(model);
+    None
+}
+
+/// Full prefix scan for the largest embedded JPEG; populates the model SOI cache on success.
+fn raw_full_scan_decode(
+    path: &Path,
+    model: Option<&str>,
+    pick_scale: fn(usize) -> ScalingFactor,
+) -> Option<(DynamicImage, String, bool)> {
+    let mmap = mmap_file(path)?;
+    let prefix_len = mmap_prefix_len(&mmap, RAW_EMBED_SCAN_BYTES);
+    #[cfg(test)]
+    raw_embed_test_add_read(prefix_len);
+    let offset = best_embedded_jpeg_offset(&mmap, prefix_len)?;
+    let result = decode_embedded_jpeg_at_offset(&mmap, prefix_len, offset, pick_scale)?;
+    if let Some(m) = model {
+        if let Some(jpeg_len) = embedded_jpeg_byte_len_from_offset(&mmap, offset) {
+            soi_model_cache().insert(m.to_owned(), SoiCacheEntry { soi_offset: offset, jpeg_len });
+        }
+    }
+    Some(result)
+}
+
 fn try_embedded_jpeg_best_raw(
     path: &Path,
     pick_scale: fn(usize) -> ScalingFactor,
 ) -> Option<(DynamicImage, String, bool)> {
-    let file_len = usize::try_from(fs::metadata(path).ok()?.len()).ok()?;
+    let file_len_u64 = fs::metadata(path).ok()?.len();
+    let file_len = usize::try_from(file_len_u64).ok()?;
     let mut exif_buf = vec![0u8; EXIF_PREFIX_BYTES];
     let n = {
         let mut f = fs::File::open(path).ok()?;
@@ -369,62 +574,46 @@ fn try_embedded_jpeg_best_raw(
     #[cfg(test)]
     raw_embed_test_add_read(n);
     exif_buf.truncate(n);
-    let model = exif_model_from_prefix(&exif_buf);
 
-    if let Some(ref m) = model {
-        if let Some(entry_ref) = soi_model_cache().get(m.as_str()) {
-            let entry = *entry_ref.value();
-            drop(entry_ref);
-            let window_start = entry.soi_offset.saturating_sub(4096);
-            if window_start < file_len && entry.soi_offset >= window_start {
-                let read_len = usize::min(
-                    file_len - window_start,
-                    (entry.soi_offset - window_start) + entry.jpeg_len + 8192,
-                );
-                if read_len > 0 {
-                    let mut window = vec![0u8; read_len];
-                    let read_ok = {
-                        let mut f = fs::File::open(path).ok()?;
-                        f.seek(SeekFrom::Start(window_start as u64)).ok()?;
-                        f.read_exact(&mut window).is_ok()
-                    };
-                    if read_ok {
-                        #[cfg(test)]
-                        raw_embed_test_add_read(read_len);
-                        let soi_in_buf = entry.soi_offset - window_start;
-                        if let Some(res) = decode_embedded_jpeg_at_offset_bytes(
-                            &window,
-                            window.len(),
-                            soi_in_buf,
-                            pick_scale,
-                        ) {
-                            eprintln!(
-                                "[soi_cache] hit model={} offset={} jpeg_len={}",
-                                m, entry.soi_offset, entry.jpeg_len
-                            );
-                            return Some(res);
-                        }
-                    }
-                }
+    let summary = parse_tiff_ifd0(&exif_buf);
+
+    // Preferred path: IFD0 tells us exactly where the preview JPEG lives.
+    // Per-file correct (no shared-offset assumption), no scan, no lock.
+    if let Some(ref s) = summary {
+        if let Some(loc) = raw_preview_loc_from_summary(s, file_len_u64) {
+            if let Some(res) = decode_preview_at_known_range(path, loc, pick_scale) {
+                return Some(res);
             }
-            soi_model_cache().remove(m.as_str());
-        } else {
-            eprintln!("[soi_cache] miss model={}", m);
         }
     }
 
-    let mmap = mmap_file(path)?;
-    let prefix_len = mmap_prefix_len(&mmap, RAW_EMBED_SCAN_BYTES);
-    #[cfg(test)]
-    raw_embed_test_add_read(prefix_len);
-    let offset = best_embedded_jpeg_offset(&mmap, prefix_len)?;
-    let result = decode_embedded_jpeg_at_offset(&mmap, prefix_len, offset, pick_scale)?;
+    let model = summary.as_ref().and_then(|s| s.model.clone());
+
     if let Some(ref m) = model {
-        if let Some(jpeg_len) = embedded_jpeg_byte_len_from_offset(&mmap, offset) {
-            soi_model_cache().insert(m.clone(), SoiCacheEntry { soi_offset: offset, jpeg_len });
+        if let Some(res) = soi_fast_path_decode(path, m, file_len, pick_scale) {
+            return Some(res);
         }
+        // Cold (or just-invalidated) cache for this model: single-flight the full scan.
+        // Whoever holds the lock scans and fills the cache; everyone queued behind it
+        // re-checks and drops to the cheap window read instead of scanning again.
+        {
+            let _scan_guard = RAW_FULL_SCAN_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if soi_model_cache().get(m.as_str()).is_none() {
+                return raw_full_scan_decode(path, Some(m), pick_scale);
+            }
+        }
+        if let Some(res) = soi_fast_path_decode(path, m, file_len, pick_scale) {
+            return Some(res);
+        }
+        // Window from the freshly populated cache didn't fit this file — scan it individually.
+        let _scan_guard = RAW_FULL_SCAN_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        return raw_full_scan_decode(path, Some(m), pick_scale);
     }
-    Some(result)
+    raw_full_scan_decode(path, None, pick_scale)
 }
 
 fn try_embedded_jpeg_best_debug(
@@ -523,8 +712,24 @@ fn decode_with_limits_max(path: &Path, max_edge: u32) -> Result<DynamicImage, im
     reader.decode()
 }
 
+/// EXIF orientation for RAW files from the IFD0 walk — avoids a second full TIFF parse
+/// through the `image` crate per file (the prefix is already in the OS page cache).
+fn raw_exif_orientation(path: &Path) -> Option<Orientation> {
+    let mut buf = vec![0u8; EXIF_PREFIX_BYTES];
+    let n = {
+        let mut f = fs::File::open(path).ok()?;
+        f.read(&mut buf).ok()?
+    };
+    buf.truncate(n);
+    let v = parse_tiff_ifd0(&buf)?.orientation?;
+    Orientation::from_exif(u8::try_from(v).ok()?)
+}
+
 /// EXIF orientation from the same path the decoder would use (TurboJPEG bypasses this, so we apply separately).
 fn decoder_orientation(path: &Path) -> Orientation {
+    if is_raw_file(path) {
+        return raw_exif_orientation(path).unwrap_or(Orientation::NoTransforms);
+    }
     let Ok(reader) = ImageReader::open(path) else {
         return Orientation::NoTransforms;
     };
@@ -663,8 +868,15 @@ fn resize_thumbnail(img: DynamicImage) -> DynamicImage {
 
 /// Disk cache JPEG: TurboJPEG SIMD encode (quality 85, 4:2:0). Do not use `image` crate JPEG encoder here.
 fn write_jpeg_cache_file(img: &DynamicImage, tmp: &Path, label: &str) -> Result<(), String> {
-    let rgb = img.to_rgb8();
-    let compressed = compress_image(&rgb, 85, Subsamp::Sub2x2)
+    let converted;
+    let rgb = match img.as_rgb8() {
+        Some(rgb) => rgb,
+        None => {
+            converted = img.to_rgb8();
+            &converted
+        }
+    };
+    let compressed = compress_image(rgb, 85, Subsamp::Sub2x2)
         .map_err(|e| format!("Failed to encode {label} JPEG: {e}"))?;
     fs::write(tmp, compressed.as_ref()).map_err(|e| format!("Failed to write {label}: {e}"))
 }
@@ -835,26 +1047,18 @@ fn ensure_thumbnail_sync_impl(source_path: &str) -> Result<String, String> {
         thumbnail_cache_index::delete_row_if_file_missing(&conn, &root, &dest)?;
     }
 
-    ENSURE_THUMB_DECOMPRESS_CALLS.store(0, Ordering::Relaxed);
-    let _decompress_count_guard = EnsureThumbDecompressCountGuard;
-    COUNT_DECOMPRESS_IN_ENSURE_THUMB.with(|c| c.set(true));
     let img = load_source_image(source);
-    let decompress_calls = ENSURE_THUMB_DECOMPRESS_CALLS.load(Ordering::Relaxed);
-    eprintln!(
-        "[ensure_thumbnail] turbojpeg decompress calls this invocation: {decompress_calls}"
-    );
-
     let thumb = resize_thumbnail(img);
 
     let tmp = dest.with_extension("jpg.tmp");
     write_jpeg_cache_file(&thumb, &tmp, "thumbnail")?;
     fs::rename(&tmp, &dest).map_err(|e| format!("Failed to finalize thumbnail: {e}"))?;
 
-    thumbnail_cache_index::with_write_lock(&root, |conn| {
-        thumbnail_cache_index::upsert_resident(conn, &root, &dest)?;
-        thumbnail_cache_index::evict_until_within_cap(conn, &root, thumbnail_cache_index::max_cache_bytes())?;
-        Ok(())
-    })?;
+    thumbnail_cache_index::record_resident_and_evict(
+        &root,
+        &dest,
+        thumbnail_cache_index::max_cache_bytes(),
+    )?;
 
     Ok(dest.to_string_lossy().into_owned())
 }
@@ -885,11 +1089,11 @@ fn ensure_preview_sync_impl(source_path: &str) -> Result<String, String> {
     write_jpeg_cache_file(&preview, &tmp, "preview")?;
     fs::rename(&tmp, &dest).map_err(|e| format!("Failed to finalize preview: {e}"))?;
 
-    thumbnail_cache_index::with_write_lock(&root, |conn| {
-        thumbnail_cache_index::upsert_resident(conn, &root, &dest)?;
-        thumbnail_cache_index::evict_until_within_cap(conn, &root, thumbnail_cache_index::max_cache_bytes())?;
-        Ok(())
-    })?;
+    thumbnail_cache_index::record_resident_and_evict(
+        &root,
+        &dest,
+        thumbnail_cache_index::max_cache_bytes(),
+    )?;
 
     Ok(dest.to_string_lossy().into_owned())
 }
@@ -1141,6 +1345,167 @@ mod tests {
         );
     }
 
+    /// Little-endian TIFF whose IFD0 carries Model + StripOffsets/StripByteCounts pointing
+    /// at an embedded JPEG — the Canon CR2 preview layout.
+    fn tiff_with_ifd0_strip_preview(jpeg: &[u8], jpeg_offset: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes());
+        // 0x0110 Model, ASCII "bb\0" inline
+        out.extend_from_slice(&0x0110u16.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(b"bb\0\0");
+        // 0x0111 StripOffsets, LONG ×1
+        out.extend_from_slice(&0x0111u16.to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&jpeg_offset.to_le_bytes());
+        // 0x0117 StripByteCounts, LONG ×1
+        out.extend_from_slice(&0x0117u16.to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(jpeg.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.resize(jpeg_offset as usize, 0);
+        out.extend_from_slice(jpeg);
+        out
+    }
+
+    /// Incompressible noise JPEG so the fixture preview exceeds [`MIN_IFD_PREVIEW_BYTES`].
+    fn noise_jpeg_bytes(dir: &Path, side: u32) -> Vec<u8> {
+        let mut img = RgbImage::new(side, side);
+        let mut seed = 0x1234_5678u32;
+        for p in img.pixels_mut() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *p = Rgb([(seed >> 8) as u8, (seed >> 16) as u8, (seed >> 24) as u8]);
+        }
+        let jpg_path = dir.join("noise.jpg");
+        img.save_with_format(&jpg_path, image::ImageFormat::Jpeg).unwrap();
+        fs::read(&jpg_path).unwrap()
+    }
+
+    /// IFD pointer path: preview decodes with a bounded read (EXIF prefix + exact JPEG range),
+    /// never falling back to the multi-MiB scan.
+    #[test]
+    fn cr2_ifd0_strip_preview_decodes_without_scan() {
+        let _guard = CACHE_ENV_LOCK.lock().unwrap();
+        reset_soi_model_cache_for_tests();
+        raw_embed_test_reset_read_counter();
+        let dir = tempfile::tempdir().unwrap();
+        let jpeg = noise_jpeg_bytes(dir.path(), 512);
+        assert!(
+            jpeg.len() as u64 >= MIN_IFD_PREVIEW_BYTES,
+            "fixture preview must exceed threshold, got {}",
+            jpeg.len()
+        );
+        let mut blob = tiff_with_ifd0_strip_preview(&jpeg, 4096);
+        // Pad the tail: a fallback scan would read this and blow the byte budget below.
+        blob.resize(blob.len() + 8 * 1024 * 1024, 0);
+        let path = dir.path().join("fake_ifd.cr2");
+        fs::write(&path, &blob).unwrap();
+
+        let (img, label, fallback) =
+            try_embedded_jpeg_best_debug(&path, false).expect("ifd preview decodes");
+        assert_eq!(label, "ifd_preview");
+        assert!(!fallback);
+        assert!(img.width() >= 256, "decoded {}x{}", img.width(), img.height());
+        let bytes = raw_embed_test_total_read_bytes();
+        let budget = (EXIF_PREFIX_BYTES + jpeg.len() + 16 * 1024) as u64;
+        assert!(
+            bytes <= budget,
+            "read {bytes} bytes > budget {budget} — fell back to scan?"
+        );
+    }
+
+    /// Manual benchmark against real RAW files:
+    /// `BETTERBRIDGE_BENCH_DIR=<folder> cargo test --release real_raw_folder_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_raw_folder_bench() {
+        let Some(dir) = std::env::var_os("BETTERBRIDGE_BENCH_DIR") else {
+            eprintln!("set BETTERBRIDGE_BENCH_DIR to run this bench");
+            return;
+        };
+        let _guard = CACHE_ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "BETTERBRIDGE_THUMBNAIL_CACHE",
+            tmp.path().join("bench").to_string_lossy().as_ref(),
+        );
+        let _unset = UnsetEnvVar("BETTERBRIDGE_THUMBNAIL_CACHE");
+        reset_soi_model_cache_for_tests();
+        let mut files: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| is_raw_file(p))
+            .collect();
+        files.sort();
+        files.truncate(12);
+        assert!(!files.is_empty(), "no RAW files in bench dir");
+        for f in &files {
+            let t = Instant::now();
+            let dbg = try_embedded_jpeg_best_debug(f, false);
+            let embed_ms = t.elapsed().as_millis();
+            let label = dbg
+                .as_ref()
+                .map(|(_, l, _)| l.clone())
+                .unwrap_or_else(|| "none".to_string());
+            let p = f.to_string_lossy().to_string();
+            let t2 = Instant::now();
+            let thumb = ensure_thumbnail_sync(&p);
+            let thumb_ms = t2.elapsed().as_millis();
+            let t3 = Instant::now();
+            let preview = ensure_preview_sync(&p);
+            let preview_ms = t3.elapsed().as_millis();
+            eprintln!(
+                "{} label={label} embed={embed_ms}ms thumb={thumb_ms}ms({}) preview={preview_ms}ms({})",
+                f.file_name().unwrap_or_default().to_string_lossy(),
+                if thumb.is_ok() { "ok" } else { "ERR" },
+                if preview.is_ok() { "ok" } else { "ERR" },
+            );
+        }
+    }
+
+    /// Diagnostic: dump the manual IFD0 walk of a real RAW's 64 KB prefix.
+    /// `BETTERBRIDGE_BENCH_DIR=<folder> cargo test --release dump_real_raw_ifd0 -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn dump_real_raw_ifd0() {
+        let Some(dir) = std::env::var_os("BETTERBRIDGE_BENCH_DIR") else {
+            eprintln!("set BETTERBRIDGE_BENCH_DIR");
+            return;
+        };
+        let mut files: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| is_raw_file(p))
+            .collect();
+        files.sort();
+        let f = files.first().expect("no RAW files");
+        let mut buf = vec![0u8; EXIF_PREFIX_BYTES];
+        let n = {
+            let mut fh = fs::File::open(f).unwrap();
+            fh.read(&mut buf).unwrap()
+        };
+        buf.truncate(n);
+        let s = parse_tiff_ifd0(&buf).expect("ifd0 walk");
+        eprintln!(
+            "=== {} ===\nstrip_offset={:?} strip_len={:?} jif_offset={:?} jif_len={:?} orientation={:?} model={:?}",
+            f.display(),
+            s.strip_offset,
+            s.strip_len,
+            s.jif_offset,
+            s.jif_len,
+            s.orientation,
+            s.model,
+        );
+    }
+
     /// Minimal little-endian TIFF IFD0 with tag 0x0110 (Model) only — enough for `kamadak-exif` prefix scan.
     fn minimal_tiff_with_model(model: &str) -> Vec<u8> {
         let model_bytes = model.as_bytes();
@@ -1197,7 +1562,9 @@ mod tests {
 
         let blob_a = fs::read(&path_a).unwrap();
         assert!(
-            exif_model_from_prefix(&blob_a[..blob_a.len().min(super::EXIF_PREFIX_BYTES)]).is_some(),
+            parse_tiff_ifd0(&blob_a[..blob_a.len().min(super::EXIF_PREFIX_BYTES)])
+                .and_then(|s| s.model)
+                .is_some(),
             "fixture must expose EXIF Model in prefix"
         );
 

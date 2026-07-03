@@ -18,22 +18,37 @@ const logicalCpus =
     ? navigator.hardwareConcurrency
     : 8
 
-/** Concurrent decode/IPC jobs sharing one pool (thumbnails + previews). */
+/**
+ * Concurrent decode/IPC jobs sharing one pool (thumbnails + previews).
+ * Sized just above the Rust decode-thread count (rayon = logical CPUs): the backend queue
+ * is FIFO, so priority only works if jobs wait *here* — a deep backend queue would let
+ * low-priority thumbs run ahead of the image the user is looking at.
+ */
 export const THUMBNAIL_MAX_CONCURRENT = Math.min(
-  128,
-  Math.max(16, logicalCpus * 2),
-)
-
-/** Background full-res prefetch jobs allowed at once (within the shared pool). */
-export const BACKGROUND_PREVIEW_MAX_CONCURRENT = Math.min(
   32,
-  Math.max(8, Math.floor(THUMBNAIL_MAX_CONCURRENT / 2)),
+  Math.max(8, logicalCpus + 2),
 )
 
-/** Selected-image full-res cap when not in rapid-navigation (hot) mode. */
+/** Low-res lane cap — always leaves pool headroom for selected/read-ahead previews. */
+export const THUMB_LANE_MAX_CONCURRENT = Math.max(
+  4,
+  THUMBNAIL_MAX_CONCURRENT - 4,
+)
+
+/**
+ * Background full-res prefetch jobs allowed at once (within the shared pool).
+ * Kept well below the Rust decode-thread count so the selected image and its
+ * read-ahead window never wait behind folder-wide warming.
+ */
+export const BACKGROUND_PREVIEW_MAX_CONCURRENT = Math.max(
+  2,
+  Math.min(8, Math.floor(logicalCpus / 2)),
+)
+
+/** Selected-image / read-ahead full-res cap. */
 export const SELECTED_PREVIEW_CAP_COLD = Math.min(
   8,
-  Math.max(4, Math.floor(THUMBNAIL_MAX_CONCURRENT / 8)),
+  Math.max(4, Math.floor(THUMBNAIL_MAX_CONCURRENT / 3)),
 )
 
 type PreviewWaiter = {
@@ -71,7 +86,7 @@ const drain = (): void => {
         continue;
       }
     }
-    if (thumbWaitQueue.length > 0) {
+    if (thumbWaitQueue.length > 0 && thumbRunning < THUMB_LANE_MAX_CONCURRENT) {
       const resolve = thumbWaitQueue.shift();
       if (resolve) {
         thumbRunning++;
@@ -144,10 +159,14 @@ export const subscribeThumbnailConcurrency = (cb: () => void): (() => void) => {
   return () => listeners.delete(cb);
 };
 
-/** Bounded `ensure_preview` (~1920px) for the settled selection — runs before thumbs and background prefetch. */
+/**
+ * Bounded `ensure_preview` (~1920px) for the selection / read-ahead — runs before thumbs
+ * and background prefetch. `urgent` jumps the lane queue (image currently under the cursor).
+ */
 export async function withSelectedPreviewConcurrency<T>(
   maxConcurrent: number,
   fn: () => Promise<T>,
+  options?: { urgent?: boolean },
 ): Promise<T> {
   const cap = Math.max(1, maxConcurrent);
 
@@ -157,7 +176,9 @@ export async function withSelectedPreviewConcurrency<T>(
       notify();
       resolve();
     } else {
-      selectedPreviewQueue.push({ cap, resolve });
+      const waiter = { cap, resolve };
+      if (options?.urgent) selectedPreviewQueue.unshift(waiter);
+      else selectedPreviewQueue.push(waiter);
       notify();
     }
   });
@@ -176,7 +197,10 @@ export async function withThumbnailConcurrency<T>(
   fn: () => Promise<T>,
 ): Promise<T> {
   await new Promise<void>((resolve) => {
-    if (globalActive() >= THUMBNAIL_MAX_CONCURRENT) {
+    if (
+      globalActive() >= THUMBNAIL_MAX_CONCURRENT ||
+      thumbRunning >= THUMB_LANE_MAX_CONCURRENT
+    ) {
       thumbWaitQueue.push(resolve);
       notify();
       return;

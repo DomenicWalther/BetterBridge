@@ -26,7 +26,10 @@ import {
   withSelectedPreviewConcurrency,
 } from "../lib/previewLimiter";
 import { sortPathsByThumbPriority } from "../lib/thumbPriorityOrder";
-import { withThumbnailConcurrency } from "../lib/thumbnailLimiter";
+import {
+  THUMB_LANE_MAX_CONCURRENT,
+  withThumbnailConcurrency,
+} from "../lib/thumbnailLimiter";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { useNavigationHeat } from "../lib/useNavigationHeat";
 import {
@@ -84,29 +87,21 @@ type ThumbnailDebugInfo = {
   timing: ThumbnailDebugTiming
 }
 
-/** Settled selection before loading bounded preview (~1920px) so rapid arrow keys skip decode work. */
+/** Settle time before folder-wide background preview warming (re)starts after navigation. */
 const SETTLE_PREVIEW_MS = 400;
 
-/** Persistent workers pull the next path as soon as the previous `ensure_thumbnail` finishes (no wave gaps). */
-async function drainWithConcurrency(
-  items: string[],
-  concurrency: number,
-  fn: (item: string) => Promise<void>,
-): Promise<void> {
-  if (items.length === 0) return;
-  let index = 0;
+/**
+ * Photo Mechanic-style read-ahead: sharp previews for the next/previous images are
+ * decoded before the user arrives, so held-arrow navigation never waits on a decode.
+ */
+const PREVIEW_READAHEAD_AFTER = 8;
+const PREVIEW_READAHEAD_BEFORE = 2;
 
-  async function worker() {
-    while (index < items.length) {
-      const i = index++;
-      await fn(items[i]);
-    }
-  }
-
-  await Promise.all(
-    Array.from({ length: Math.max(1, concurrency) }, worker),
-  );
-}
+/**
+ * Max sharp-preview URLs held in webview memory (LRU). The disk JPEG cache is the real
+ * cache; keeping hundreds of multi-MB data URLs alive stalls the webview over time.
+ */
+const PREVIEW_URL_LRU_MAX = 48;
 
 /**
  * Invokes `ensure_preview` only — callers must wrap with `withSelectedPreviewConcurrency`
@@ -333,8 +328,21 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
   const [sharpPreviewReady, setSharpPreviewReady] = useState(false);
   const [otherFilesListHidden, setOtherFilesListHidden] = useState(false);
 
+  /** Selection + read-ahead paths: protected from preview LRU eviction; queued decodes outside it are dropped. */
+  const previewWindowRef = useRef<Set<string>>(new Set());
+
+  /** Paths whose bounded preview JPEG already exists on disk this session (folder-wide warming skips them). */
+  const previewDiskWarmRef = useRef<Set<string>>(new Set());
+
+  /** Mirrors `primaryPathForSingle` for async staleness checks. */
+  const primaryPathRef = useRef<string | null>(null);
+
+  /** Mirrors `gridPaths` so LRU eviction never drops a tile the comparison grid is showing. */
+  const gridPathsRef = useRef<string[]>([]);
+
   const primaryPathForSingle =
     selectedPaths.length === 1 ? selectedPaths[0] : null;
+  primaryPathRef.current = primaryPathForSingle;
   const navigationHeatPath =
     selectedPaths.length >= 2
       ? activePath
@@ -355,8 +363,30 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     setThumbVersion((v) => v + 1);
   }, []);
 
+  /** LRU-bounded sharp-preview store; evicts oldest entries not in the selection window or grid. */
+  const storePreviewUrl = useCallback((path: string, url: string) => {
+    previewDiskWarmRef.current.add(path);
+    const map = previewUrlMapRef.current;
+    if (map.get(path) === url) return;
+    map.delete(path);
+    map.set(path, url);
+    if (map.size > PREVIEW_URL_LRU_MAX) {
+      for (const key of map.keys()) {
+        if (map.size <= PREVIEW_URL_LRU_MAX) break;
+        if (key === primaryPathRef.current) continue;
+        if (previewWindowRef.current.has(key)) continue;
+        if (gridPathsRef.current.includes(key)) continue;
+        map.delete(key);
+      }
+    }
+    setPreviewUrlVersion((v) => v + 1);
+  }, []);
+
   /** Avoid stacking duplicate `ensure_preview` calls for the same path (e.g. hover churn). */
   const prefetchingPreviewRef = useRef<Set<string>>(new Set());
+
+  /** Paths with an `ensure_thumbnail` IPC in flight — overlapping drain runs must not re-enqueue them. */
+  const thumbInFlightRef = useRef<Set<string>>(new Set());
 
   const thumbPhaseCompleteRef = useRef(false);
 
@@ -368,34 +398,42 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     setOtherFilesListHidden(false);
   }, []);
 
-  const prefetchPreviewIfNeeded = useCallback((path: string) => {
-    if (!thumbPhaseCompleteRef.current) return;
-    if (isHotRef.current) return;
-    if (previewUrlMapRef.current.has(path)) return;
-    if (prefetchingPreviewRef.current.has(path)) return;
-    prefetchingPreviewRef.current.add(path);
-    const folderSnapshot = folderPathRef.current;
-    if (!folderSnapshot) {
-      prefetchingPreviewRef.current.delete(path);
-      return;
-    }
-    void (async () => {
-      try {
-        const url = await withBackgroundPreviewConcurrency(
-          BACKGROUND_PREVIEW_MAX_CONCURRENT,
-          () => ensurePreviewForMain(path),
-        );
-        if (folderPathRef.current !== folderSnapshot) return;
-        if (previewUrlMapRef.current.has(path)) return;
-        previewUrlMapRef.current.set(path, url);
-        setPreviewUrlVersion((v) => v + 1);
-      } catch {
-        /* hover prefetch is best-effort */
-      } finally {
+  const prefetchPreviewIfNeeded = useCallback(
+    (path: string) => {
+      if (!thumbPhaseCompleteRef.current) return;
+      if (isHotRef.current) return;
+      if (previewUrlMapRef.current.has(path)) return;
+      if (prefetchingPreviewRef.current.has(path)) return;
+      prefetchingPreviewRef.current.add(path);
+      const folderSnapshot = folderPathRef.current;
+      if (!folderSnapshot) {
         prefetchingPreviewRef.current.delete(path);
+        return;
       }
-    })();
-  }, []);
+      void (async () => {
+        try {
+          const url = await withBackgroundPreviewConcurrency(
+            BACKGROUND_PREVIEW_MAX_CONCURRENT,
+            async () => {
+              // Yield the slot immediately during navigation or after a folder
+              // switch — the folder-wide warming effect re-enqueues on settle.
+              if (folderPathRef.current !== folderSnapshot) return null;
+              if (isHotRef.current) return null;
+              return ensurePreviewForMain(path);
+            },
+          );
+          if (url === null) return;
+          if (folderPathRef.current !== folderSnapshot) return;
+          storePreviewUrl(path, url);
+        } catch {
+          /* hover prefetch is best-effort */
+        } finally {
+          prefetchingPreviewRef.current.delete(path);
+        }
+      })();
+    },
+    [storePreviewUrl],
+  );
 
   useEffect(() => {
     if (!folderPath) {
@@ -420,6 +458,9 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
       setFullFallbackPath(null);
       setOtherFilesListHidden(false);
       prefetchingPreviewRef.current.clear();
+      thumbInFlightRef.current.clear();
+      previewWindowRef.current.clear();
+      previewDiskWarmRef.current.clear();
       return;
     }
     let cancelled = false;
@@ -442,6 +483,9 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     setFullFallbackPath(null);
     setOtherFilesListHidden(false);
     prefetchingPreviewRef.current.clear();
+    thumbInFlightRef.current.clear();
+    previewWindowRef.current.clear();
+    previewDiskWarmRef.current.clear();
     void (async () => {
       try {
         const list = await invoke<FsEntry[]>("list_directory", {
@@ -510,17 +554,20 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     return () => window.clearTimeout(t);
   }, [folderPath, filterSortVersion]);
 
-  const files = entries?.filter((e) => !e.isDirectory) ?? [];
-  const images = files.filter((f) => isImageFilename(f.name));
-  const other = files.filter((f) => !isImageFilename(f.name));
+  const files = useMemo(
+    () => entries?.filter((e) => !e.isDirectory) ?? [],
+    [entries],
+  );
+  const images = useMemo(
+    () => files.filter((f) => isImageFilename(f.name)),
+    [files],
+  );
+  const other = useMemo(
+    () => files.filter((f) => !isImageFilename(f.name)),
+    [files],
+  );
 
-  const imagePaths = useMemo(() => {
-    if (!entries) return [];
-    return entries
-      .filter((e) => !e.isDirectory)
-      .filter((f) => isImageFilename(f.name))
-      .map((i) => i.path);
-  }, [entries]);
+  const imagePaths = useMemo(() => images.map((i) => i.path), [images]);
 
   const viewIndices = useMemo(() => {
     const sk = sortKeyRef.current;
@@ -578,6 +625,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
       ),
     [selectedPaths, viewPathSet],
   );
+  gridPathsRef.current = gridPaths;
 
   const keyboardPrimaryPath =
     selectedPaths.length >= 2
@@ -1010,51 +1058,91 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     });
   }, [selectedPaths, gridPaths]);
 
-  /** Center-out priority, constant-concurrency drain of `ensure_thumbnail` until every image has a thumb or failure. */
+  /**
+   * Drains `ensure_thumbnail` until every image has a thumb or failure. Each worker picks
+   * its next target only when a slot frees: the pending path nearest the *live* selection
+   * (ahead of it preferred). Jumping mid-folder re-targets generation on the next pull —
+   * no restart, no duplicate work.
+   */
   useEffect(() => {
     if (!folderPath || entries === null || viewPaths.length === 0) return;
     let cancelled = false;
-    const run = async () => {
-      const pending = viewPaths.filter(
+    const folderSnapshot = folderPath;
+    const indexByPath = new Map(viewPaths.map((p, i) => [p, i] as const));
+    const remaining = new Set(
+      viewPaths.filter(
         (p) =>
-          !thumbMapRef.current.has(p) && !thumbFailedMapRef.current.has(p),
-      );
-      if (pending.length === 0) return;
-      const ordered = sortPathsByThumbPriority(
-        pending,
-        selectedPathForThumbPriorityRef.current,
-      );
-      const cpus =
-        typeof navigator !== "undefined" &&
-        typeof navigator.hardwareConcurrency === "number" &&
-        navigator.hardwareConcurrency > 0
-          ? navigator.hardwareConcurrency
-          : 8;
-      const concurrency = Math.min(cpus * 2, 32);
-      await drainWithConcurrency(ordered, concurrency, async (path) => {
-        if (cancelled) return;
-        try {
-          const cached = await withThumbnailConcurrency(() =>
-            invoke<string>("ensure_thumbnail", { path }),
-          );
+          !thumbMapRef.current.has(p) &&
+          !thumbFailedMapRef.current.has(p) &&
+          !thumbInFlightRef.current.has(p),
+      ),
+    );
+    if (remaining.size === 0) return;
+
+    const takeNext = (): string | null => {
+      const sel = selectedPathForThumbPriorityRef.current;
+      const selIdx = (sel != null ? indexByPath.get(sel) : undefined) ?? 0;
+      let best: string | null = null;
+      let bestScore = Number.POSITIVE_INFINITY;
+      for (const p of remaining) {
+        const i = indexByPath.get(p) ?? 0;
+        const d = i - selIdx;
+        // Ahead of the selection wins over behind at equal distance (arrow keys go forward).
+        const score = d >= 0 ? 2 * d : -2 * d + 1;
+        if (score < bestScore) {
+          bestScore = score;
+          best = p;
+        }
+      }
+      if (best !== null) remaining.delete(best);
+      return best;
+    };
+
+    const worker = async (): Promise<void> => {
+      while (!cancelled && remaining.size > 0) {
+        await withThumbnailConcurrency(async () => {
           if (cancelled) return;
-          const url = mediaUrlFromInvokeResult(cached);
-          registerThumb(path, url);
-        } catch {
-          if (!cancelled) {
-            if (!thumbFailedMapRef.current.has(path)) {
+          const path = takeNext();
+          if (path === null) return;
+          if (
+            thumbMapRef.current.has(path) ||
+            thumbFailedMapRef.current.has(path) ||
+            thumbInFlightRef.current.has(path)
+          )
+            return;
+          thumbInFlightRef.current.add(path);
+          try {
+            // Skip the invoke once the folder changed, so stale jobs don't occupy the pool.
+            if (folderPathRef.current !== folderSnapshot) return;
+            const cached = await invoke<string>("ensure_thumbnail", { path });
+            // Register even if this run was superseded — the decode is done and
+            // the URL is valid as long as we're still on the same folder.
+            if (folderPathRef.current !== folderSnapshot) return;
+            registerThumb(path, mediaUrlFromInvokeResult(cached));
+          } catch {
+            if (
+              folderPathRef.current === folderSnapshot &&
+              !thumbFailedMapRef.current.has(path)
+            ) {
               thumbFailedMapRef.current.set(path, true);
               setThumbFailedVersion((v) => v + 1);
             }
+          } finally {
+            thumbInFlightRef.current.delete(path);
           }
-        }
-      });
+        });
+      }
     };
-    void run();
+
+    void Promise.all(
+      Array.from({ length: THUMB_LANE_MAX_CONCURRENT }, () => worker()),
+    );
     return () => {
       cancelled = true;
     };
-  }, [folderPath, entries, viewPaths, registerThumb]);
+    // Keyed on viewPathsKey (content) — viewPaths identity churns with unrelated version bumps.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [folderPath, entries, viewPathsKey, registerThumb]);
 
   /** Before paint so the sharp preview never shows the previous image at full opacity. */
   useLayoutEffect(() => {
@@ -1062,38 +1150,101 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     setFullFallbackPath(null);
   }, [primaryPathForSingle]);
 
-  /** Bounded preview (~1920px) for the settled selection only (debounced). */
+  /**
+   * Bounded preview (~1920px) for the current selection — requested immediately, no settle
+   * delay. During held-arrow navigation the read-ahead window below has usually decoded it
+   * already; queued requests that go stale (selection moved past) skip their decode.
+   */
   useEffect(() => {
     if (selectedPaths.length !== 1) return;
-    const singlePath = selectedPaths[0];
-    if (!debouncedSelectedPath) return;
-    if (debouncedSelectedPath !== singlePath) return;
-    if (previewUrlMapRef.current.has(debouncedSelectedPath)) return;
+    const path = selectedPaths[0];
+    if (previewUrlMapRef.current.has(path)) return;
     const folderSnapshot = folderPathRef.current;
     if (!folderSnapshot) return;
-    let cancelled = false;
-    const path = debouncedSelectedPath;
     void (async () => {
       try {
         const url = await withSelectedPreviewConcurrency(
-          isHot ? 1 : SELECTED_PREVIEW_CAP_COLD,
-          () => ensurePreviewForMain(path),
+          SELECTED_PREVIEW_CAP_COLD,
+          async () => {
+            if (folderPathRef.current !== folderSnapshot) return null;
+            // Stale by the time a slot freed and no longer near the selection — skip.
+            if (
+              primaryPathRef.current !== path &&
+              !previewWindowRef.current.has(path)
+            )
+              return null;
+            return ensurePreviewForMain(path);
+          },
+          // The image under the cursor jumps ahead of queued read-ahead work.
+          { urgent: true },
         );
-        if (cancelled) return;
+        if (url === null) return;
         if (folderPathRef.current !== folderSnapshot) return;
-        if (previewUrlMapRef.current.get(path) === url) return;
-        previewUrlMapRef.current.set(path, url);
-        setPreviewUrlVersion((v) => v + 1);
+        storePreviewUrl(path, url);
       } catch {
-        if (!cancelled && folderPathRef.current === folderSnapshot) {
+        if (
+          folderPathRef.current === folderSnapshot &&
+          primaryPathRef.current === path
+        ) {
           setFullFallbackPath(path);
         }
       }
     })();
-    return () => {
-      cancelled = true;
-    };
-  }, [debouncedSelectedPath, selectedPaths, isHot, folderPath]);
+  }, [selectedPaths, storePreviewUrl]);
+
+  /**
+   * Read-ahead: decode sharp previews for the next {@link PREVIEW_READAHEAD_AFTER} /
+   * previous {@link PREVIEW_READAHEAD_BEFORE} images at selected priority, so holding an
+   * arrow key lands on already-decoded previews (Photo Mechanic behavior). Queued jobs
+   * whose path fell out of the moving window skip their decode when their slot frees.
+   */
+  useEffect(() => {
+    if (!primaryPathForSingle) {
+      previewWindowRef.current = new Set();
+      return;
+    }
+    const idx = viewPaths.indexOf(primaryPathForSingle);
+    if (idx < 0) {
+      previewWindowRef.current = new Set();
+      return;
+    }
+    const ahead: string[] = [];
+    for (let d = 1; d <= PREVIEW_READAHEAD_AFTER; d++) {
+      if (idx + d < viewPaths.length) ahead.push(viewPaths[idx + d]);
+    }
+    for (let d = 1; d <= PREVIEW_READAHEAD_BEFORE; d++) {
+      if (idx - d >= 0) ahead.push(viewPaths[idx - d]);
+    }
+    previewWindowRef.current = new Set([primaryPathForSingle, ...ahead]);
+    const folderSnapshot = folderPathRef.current;
+    if (!folderSnapshot) return;
+    for (const path of ahead) {
+      if (previewUrlMapRef.current.has(path)) continue;
+      if (prefetchingPreviewRef.current.has(path)) continue;
+      prefetchingPreviewRef.current.add(path);
+      void (async () => {
+        try {
+          const url = await withSelectedPreviewConcurrency(
+            SELECTED_PREVIEW_CAP_COLD,
+            async () => {
+              if (folderPathRef.current !== folderSnapshot) return null;
+              if (!previewWindowRef.current.has(path)) return null;
+              return ensurePreviewForMain(path);
+            },
+          );
+          if (url === null) return;
+          if (folderPathRef.current !== folderSnapshot) return;
+          storePreviewUrl(path, url);
+        } catch {
+          /* read-ahead is best-effort */
+        } finally {
+          prefetchingPreviewRef.current.delete(path);
+        }
+      })();
+    }
+    // viewPathsKey is content-stable; viewPaths identity churns with unrelated version bumps.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [primaryPathForSingle, viewPathsKey, storePreviewUrl]);
 
   /** Full-res previews for comparison grid (concurrent ensure_preview per tile). */
   useEffect(() => {
@@ -1117,7 +1268,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
                 if (cancelled) return;
                 if (folderPathRef.current !== folderSnapshot) return;
                 if (previewUrlMapRef.current.has(path)) return;
-                previewUrlMapRef.current.set(path, url);
+                storePreviewUrl(path, url);
               } catch {
                 /* tile shows placeholder */
               }
@@ -1130,19 +1281,26 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     return () => {
       cancelled = true;
     };
-  }, [selectedPaths, gridPaths, folderPath, isHot]);
+  }, [selectedPaths, gridPaths, folderPath, isHot, storePreviewUrl]);
 
-  /** Background bounded preview for the rest of the folder — only after all thumbs finished or failed. */
+  /**
+   * Background bounded preview for the rest of the folder — only after all thumbs finished
+   * or failed. Warms the disk cache center-out from the current selection; paths already
+   * warmed this session are skipped (their in-memory URL may have been LRU-evicted).
+   */
   useEffect(() => {
     if (entries === null || isHot) return;
     if (!thumbPhaseComplete) return;
     /** Avoid prefetch storm when `isHot` goes cold ~280ms before debounced selection settles (~400ms). */
     if (primaryPathForSingle !== debouncedSelectedPath) return;
-    const imgs = entries
+    const paths = entries
       .filter((e) => !e.isDirectory)
-      .filter((f) => isImageFilename(f.name));
-    for (const f of imgs) {
-      prefetchPreviewIfNeeded(f.path);
+      .filter((f) => isImageFilename(f.name))
+      .map((f) => f.path);
+    const ordered = sortPathsByThumbPriority(paths, primaryPathForSingle);
+    for (const p of ordered) {
+      if (previewDiskWarmRef.current.has(p)) continue;
+      prefetchPreviewIfNeeded(p);
     }
   }, [
     entries,
