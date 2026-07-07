@@ -79,12 +79,13 @@ describe("FileList", () => {
       ).toBeInTheDocument();
     });
 
-    expect(screen.getByText("notes.txt")).toBeInTheDocument();
+    // Non-image files are collapsed by default; only the count is shown.
+    expect(screen.queryByText("notes.txt")).not.toBeInTheDocument();
     expect(screen.getByText(/1 image/)).toBeInTheDocument();
     expect(screen.getByText(/1 other file/)).toBeInTheDocument();
   });
 
-  it("lets the user hide the other files list and show it again", async () => {
+  it("lets the user show the other files list and hide it again", async () => {
     const user = userEvent.setup();
     vi.mocked(tauri.invoke).mockImplementation(async (cmd: string) => {
       if (cmd === "list_directory") {
@@ -108,18 +109,21 @@ describe("FileList", () => {
     render(<FileList folderPath="/tmp" libraryRoot="/tmp" />);
 
     await waitFor(() => {
-      expect(screen.getByText("notes.txt")).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: /show other files list/i }),
+      ).toBeInTheDocument();
     });
-
-    await user.click(
-      screen.getByRole("button", { name: /hide other files list/i }),
-    );
     expect(screen.queryByText("notes.txt")).not.toBeInTheDocument();
 
     await user.click(
       screen.getByRole("button", { name: /show other files list/i }),
     );
     expect(screen.getByText("notes.txt")).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: /hide other files list/i }),
+    );
+    expect(screen.queryByText("notes.txt")).not.toBeInTheDocument();
   });
 
   it("shows an error message when invoke fails", async () => {
@@ -195,7 +199,7 @@ describe("FileList", () => {
     render(<FileList folderPath="/tmp" libraryRoot="/tmp" />);
 
     await waitFor(() => {
-      expect(screen.getByText("notes.txt")).toBeInTheDocument();
+      expect(screen.getByText(/1 other file/)).toBeInTheDocument();
     });
 
     const thumbCalls = vi.mocked(tauri.invoke).mock.calls.filter(

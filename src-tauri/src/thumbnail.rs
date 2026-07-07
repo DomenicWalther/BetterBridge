@@ -6,7 +6,7 @@
 //! LRU eviction keeps total cached JPEG size bounded. Override the cap with
 //! `BETTERBRIDGE_THUMBNAIL_CACHE_MAX_BYTES` (decimal bytes); default is 10 GiB (base 1024).
 //!
-//! **RAW (CR2, NEF, …):** Prefer the **largest embedded JPEG** (camera preview), decoded with
+//! **RAW (CR2, CR3, NEF, …):** Prefer the **largest embedded JPEG** (camera preview), decoded with
 //! TurboJPEG DCT scaling — not a full demosaic. Full LibRaw-style decode is intentionally out of
 //! scope for culling speed; see design specs.
 
@@ -268,12 +268,245 @@ fn raw_preview_loc_from_summary(sum: &TiffIfd0Summary, file_len: u64) -> Option<
     best
 }
 
+/// Top-level `uuid` box in a CR3 that wraps the `PRVW` preview-JPEG box.
+const CR3_PRVW_UUID: [u8; 16] = [
+    0xea, 0xf4, 0x2b, 0x5e, 0x1c, 0x98, 0x4b, 0x88, 0xb9, 0xfb, 0xb7, 0xdc, 0x40, 0x6e, 0x4d, 0x16,
+];
+
+/// `moov`-child `uuid` box holding Canon metadata; its `CMT1` child is a plain TIFF IFD0
+/// (orientation, model) that [`parse_tiff_ifd0`] can walk unchanged.
+const CR3_META_UUID: [u8; 16] = [
+    0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48,
+];
+
+/// Cap on the in-memory read of a CR3 `moov` box (real files stay well under 1 MiB).
+const CR3_MOOV_READ_CAP: u64 = 8 * 1024 * 1024;
+
+/// What the CR3 box walk yields: exact embedded-JPEG ranges plus EXIF orientation.
+struct Cr3Info {
+    /// Verified JPEG ranges (SOI-checked), largest first: full-size JPEG track and/or `PRVW`.
+    jpeg_candidates: Vec<RawPreviewLoc>,
+    orientation: Option<u16>,
+}
+
+fn rd_be32(buf: &[u8], o: usize) -> Option<u32> {
+    let b = buf.get(o..o + 4)?;
+    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn rd_be64(buf: &[u8], o: usize) -> Option<u64> {
+    let b = buf.get(o..o + 8)?;
+    let mut a = [0u8; 8];
+    a.copy_from_slice(b);
+    Some(u64::from_be_bytes(a))
+}
+
+/// Child boxes of an in-memory ISO-BMFF payload: `(fourcc, payload range)`.
+/// A box whose declared size runs past the buffer yields its readable part, then iteration stops.
+fn bmff_boxes(buf: &[u8]) -> Vec<([u8; 4], std::ops::Range<usize>)> {
+    let mut out = Vec::new();
+    let mut o = 0usize;
+    while o + 8 <= buf.len() {
+        let size32 = u32::from_be_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+        let typ = [buf[o + 4], buf[o + 5], buf[o + 6], buf[o + 7]];
+        let (hdr, size) = match size32 {
+            0 => (8usize, (buf.len() - o) as u64),
+            1 => {
+                let Some(s) = rd_be64(buf, o + 8) else { break };
+                (16usize, s)
+            }
+            s => (8usize, u64::from(s)),
+        };
+        if size < hdr as u64 {
+            break;
+        }
+        let Some(end) = (o as u64).checked_add(size) else {
+            break;
+        };
+        if end > buf.len() as u64 {
+            out.push((typ, (o + hdr).min(buf.len())..buf.len()));
+            break;
+        }
+        let end = end as usize;
+        out.push((typ, o + hdr..end));
+        o = end;
+    }
+    out
+}
+
+fn bmff_child<'a>(buf: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
+    bmff_boxes(buf)
+        .into_iter()
+        .find_map(|(t, r)| (&t == fourcc).then(|| &buf[r]))
+}
+
+/// JPEG range from the `PRVW` box inside the preview `uuid` payload. After the box header:
+/// u32 + u16 (unknown), u16 width, u16 height, u16 (unknown), u32 jpeg_len, JPEG bytes.
+/// `uuid_head` starts at the 16-byte usertype (file offset `payload_off`).
+fn cr3_prvw_loc(uuid_head: &[u8], payload_off: u64, payload_len: u64) -> Option<RawPreviewLoc> {
+    let fourcc_pos = uuid_head
+        .windows(4)
+        .position(|w| w == b"PRVW")?;
+    let fields = fourcc_pos.checked_sub(4)? + 8;
+    let jpeg_len = u64::from(rd_be32(uuid_head, fields + 12)?);
+    let jpeg_off = (fields + 16) as u64;
+    if jpeg_len == 0 || jpeg_off.checked_add(jpeg_len)? > payload_len {
+        return None;
+    }
+    Some(RawPreviewLoc {
+        offset: payload_off.checked_add(jpeg_off)?,
+        len: jpeg_len,
+    })
+}
+
+/// First sample (offset, length) of a `trak` — CR3 stores the full-size preview JPEG as
+/// the single sample of its first track; the raw (crx) tracks are filtered out later by
+/// the SOI check since they don't start with `FF D8`.
+fn cr3_track_sample_loc(trak: &[u8]) -> Option<RawPreviewLoc> {
+    let stbl = bmff_child(bmff_child(bmff_child(trak, b"mdia")?, b"minf")?, b"stbl")?;
+    let stsz = bmff_child(stbl, b"stsz")?;
+    let fixed = rd_be32(stsz, 4)?;
+    let len = if fixed != 0 {
+        u64::from(fixed)
+    } else {
+        u64::from(rd_be32(stsz, 12)?)
+    };
+    let offset = if let Some(stco) = bmff_child(stbl, b"stco") {
+        u64::from(rd_be32(stco, 8)?)
+    } else {
+        rd_be64(bmff_child(stbl, b"co64")?, 8)?
+    };
+    if offset == 0 || len == 0 {
+        return None;
+    }
+    Some(RawPreviewLoc { offset, len })
+}
+
+/// Walks a CR3's ISO-BMFF box structure (ftyp/moov/uuid headers only — no scan) and returns
+/// the exact embedded-JPEG ranges plus orientation. Analog of the TIFF IFD0 fast path:
+/// per-file correct offsets straight from the container, ~tens of KiB read.
+fn parse_cr3(path: &Path) -> Option<Cr3Info> {
+    let file_len = fs::metadata(path).ok()?.len();
+    let mut f = fs::File::open(path).ok()?;
+
+    let mut saw_ftyp = false;
+    let mut moov_buf: Option<Vec<u8>> = None;
+    let mut prvw: Option<RawPreviewLoc> = None;
+
+    let mut off: u64 = 0;
+    while off + 8 <= file_len {
+        let mut hdr = [0u8; 16];
+        f.seek(SeekFrom::Start(off)).ok()?;
+        let hdr_read = f.read(&mut hdr).ok()?;
+        if hdr_read < 8 {
+            break;
+        }
+        #[cfg(test)]
+        raw_embed_test_add_read(hdr_read);
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let typ = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (hdr_len, size) = match size32 {
+            0 => (8u64, file_len - off),
+            1 => {
+                if hdr_read < 16 {
+                    break;
+                }
+                (16u64, rd_be64(&hdr, 8)?)
+            }
+            s => (8u64, u64::from(s)),
+        };
+        if size < hdr_len {
+            break;
+        }
+        let payload_off = off + hdr_len;
+        let payload_len = size - hdr_len;
+        match &typ {
+            b"ftyp" => saw_ftyp = true,
+            b"moov" => {
+                let want = payload_len
+                    .min(CR3_MOOV_READ_CAP)
+                    .min(file_len.saturating_sub(payload_off));
+                let mut buf = vec![0u8; usize::try_from(want).ok()?];
+                f.seek(SeekFrom::Start(payload_off)).ok()?;
+                f.read_exact(&mut buf).ok()?;
+                #[cfg(test)]
+                raw_embed_test_add_read(buf.len());
+                moov_buf = Some(buf);
+            }
+            b"uuid" => {
+                // 16-byte usertype + enough for the small PRVW header.
+                let mut head = [0u8; 64];
+                f.seek(SeekFrom::Start(payload_off)).ok()?;
+                let n = f.read(&mut head).ok()?;
+                #[cfg(test)]
+                raw_embed_test_add_read(n);
+                let head = &head[..n];
+                if head.len() >= 16 && head[..16] == CR3_PRVW_UUID {
+                    prvw = cr3_prvw_loc(head, payload_off, payload_len);
+                }
+            }
+            _ => {}
+        }
+        off = off.checked_add(size)?;
+    }
+    if !saw_ftyp {
+        return None;
+    }
+
+    let mut orientation = None;
+    let mut candidates: Vec<RawPreviewLoc> = Vec::new();
+    candidates.extend(prvw);
+    if let Some(moov) = moov_buf.as_deref() {
+        for (typ, r) in bmff_boxes(moov) {
+            match &typ {
+                b"uuid" => {
+                    let payload = &moov[r];
+                    if payload.len() >= 16 && payload[..16] == CR3_META_UUID {
+                        if let Some(cmt1) = bmff_child(&payload[16..], b"CMT1") {
+                            if let Some(sum) = parse_tiff_ifd0(cmt1) {
+                                orientation = sum.orientation;
+                            }
+                        }
+                    }
+                }
+                b"trak" => candidates.extend(cr3_track_sample_loc(&moov[r])),
+                _ => {}
+            }
+        }
+    }
+
+    candidates.retain(|c| {
+        if c.len < MIN_IFD_PREVIEW_BYTES {
+            return false;
+        }
+        match c.offset.checked_add(c.len) {
+            Some(end) if end <= file_len => {}
+            _ => return false,
+        }
+        // 2-byte SOI probe rejects the crx raw tracks before anyone reads their multi-MiB payload.
+        let mut soi = [0u8; 2];
+        let ok = f.seek(SeekFrom::Start(c.offset)).is_ok() && f.read_exact(&mut soi).is_ok();
+        #[cfg(test)]
+        if ok {
+            raw_embed_test_add_read(2);
+        }
+        ok && soi == [0xFF, 0xD8]
+    });
+    candidates.sort_by(|a, b| b.len.cmp(&a.len));
+    Some(Cr3Info {
+        jpeg_candidates: candidates,
+        orientation,
+    })
+}
+
 /// Reads exactly `loc` and decodes it as JPEG. Returns `None` (caller falls back to the
 /// scan path) when the range does not start with an SOI marker or fails to decode.
+/// `label` is the decode-source tag surfaced in debug output (e.g. `"ifd_preview"`).
 fn decode_preview_at_known_range(
     path: &Path,
     loc: RawPreviewLoc,
     pick_scale: fn(usize) -> ScalingFactor,
+    label: &str,
 ) -> Option<(DynamicImage, String, bool)> {
     let len = usize::try_from(loc.len).ok()?;
     let mut buf = vec![0u8; len];
@@ -288,7 +521,7 @@ fn decode_preview_at_known_range(
         return None;
     }
     let img = load_jpeg_bytes_via_turbojpeg_scaled(&buf, pick_scale)?;
-    Some((img, "ifd_preview".to_string(), false))
+    Some((img, label.to_string(), false))
 }
 
 #[cfg(test)]
@@ -318,13 +551,20 @@ fn reset_soi_model_cache_for_tests() {
     soi_model_cache().clear();
 }
 
+fn is_cr3_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|e| e.eq_ignore_ascii_case("cr3"))
+        .unwrap_or(false)
+}
+
 fn is_raw_file(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
         .map(|e| {
             matches!(
                 e.to_ascii_lowercase().as_str(),
-                "cr2" | "nef" | "nrw" | "arw" | "dng" | "orf" | "raw" | "rw2" | "pef"
+                "cr2" | "cr3" | "nef" | "nrw" | "arw" | "dng" | "orf" | "raw" | "rw2" | "pef"
             )
         })
         .unwrap_or(false)
@@ -560,10 +800,29 @@ fn raw_full_scan_decode(
     Some(result)
 }
 
+/// CR3 decode: exact ranges from the box walk, largest first. The box structure (not a
+/// per-model cache) is the fast path, so a parse failure just drops to the generic scan.
+fn try_embedded_jpeg_best_cr3(
+    path: &Path,
+    pick_scale: fn(usize) -> ScalingFactor,
+) -> Option<(DynamicImage, String, bool)> {
+    if let Some(info) = parse_cr3(path) {
+        for loc in info.jpeg_candidates {
+            if let Some(res) = decode_preview_at_known_range(path, loc, pick_scale, "cr3_preview") {
+                return Some(res);
+            }
+        }
+    }
+    raw_full_scan_decode(path, None, pick_scale)
+}
+
 fn try_embedded_jpeg_best_raw(
     path: &Path,
     pick_scale: fn(usize) -> ScalingFactor,
 ) -> Option<(DynamicImage, String, bool)> {
+    if is_cr3_file(path) {
+        return try_embedded_jpeg_best_cr3(path, pick_scale);
+    }
     let file_len_u64 = fs::metadata(path).ok()?.len();
     let file_len = usize::try_from(file_len_u64).ok()?;
     let mut exif_buf = vec![0u8; EXIF_PREFIX_BYTES];
@@ -581,7 +840,7 @@ fn try_embedded_jpeg_best_raw(
     // Per-file correct (no shared-offset assumption), no scan, no lock.
     if let Some(ref s) = summary {
         if let Some(loc) = raw_preview_loc_from_summary(s, file_len_u64) {
-            if let Some(res) = decode_preview_at_known_range(path, loc, pick_scale) {
+            if let Some(res) = decode_preview_at_known_range(path, loc, pick_scale, "ifd_preview") {
                 return Some(res);
             }
         }
@@ -715,6 +974,10 @@ fn decode_with_limits_max(path: &Path, max_edge: u32) -> Result<DynamicImage, im
 /// EXIF orientation for RAW files from the IFD0 walk — avoids a second full TIFF parse
 /// through the `image` crate per file (the prefix is already in the OS page cache).
 fn raw_exif_orientation(path: &Path) -> Option<Orientation> {
+    if is_cr3_file(path) {
+        let v = parse_cr3(path)?.orientation?;
+        return Orientation::from_exif(u8::try_from(v).ok()?);
+    }
     let mut buf = vec![0u8; EXIF_PREFIX_BYTES];
     let n = {
         let mut f = fs::File::open(path).ok()?;
@@ -1418,6 +1681,145 @@ mod tests {
             bytes <= budget,
             "read {bytes} bytes > budget {budget} — fell back to scan?"
         );
+    }
+
+    fn bmff_box_bytes(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(8 + payload.len());
+        v.extend_from_slice(&u32::try_from(8 + payload.len()).unwrap().to_be_bytes());
+        v.extend_from_slice(typ);
+        v.extend_from_slice(payload);
+        v
+    }
+
+    /// Minimal little-endian TIFF IFD0 carrying only Orientation (CMT1 payload shape).
+    fn tiff_with_orientation(orient: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x0112u16.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&orient.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out
+    }
+
+    /// Fake CR3: `ftyp` + `mdat` (track JPEG + pad) + `moov` (meta uuid with CMT1, trak with
+    /// stsz/co64 pointing into mdat) + top-level preview uuid wrapping a `PRVW` box.
+    fn fake_cr3(
+        track_jpeg: Option<&[u8]>,
+        prvw_jpeg: Option<&[u8]>,
+        orientation: Option<u16>,
+        pad_tail: usize,
+    ) -> Vec<u8> {
+        let ftyp = bmff_box_bytes(b"ftyp", b"crx \x00\x00\x00\x01crx isom");
+        let mdat_payload_off = ftyp.len() as u64 + 8;
+        let mut mdat_payload = track_jpeg.map(|j| j.to_vec()).unwrap_or_default();
+        mdat_payload.resize(mdat_payload.len() + pad_tail, 0);
+        let mdat = bmff_box_bytes(b"mdat", &mdat_payload);
+
+        let mut moov_payload = Vec::new();
+        if let Some(orient) = orientation {
+            let cmt1 = bmff_box_bytes(b"CMT1", &tiff_with_orientation(orient));
+            let mut uuid_payload = CR3_META_UUID.to_vec();
+            uuid_payload.extend_from_slice(&cmt1);
+            moov_payload.extend_from_slice(&bmff_box_bytes(b"uuid", &uuid_payload));
+        }
+        if let Some(jpeg) = track_jpeg {
+            let mut stsz = vec![0u8; 4];
+            stsz.extend_from_slice(&u32::try_from(jpeg.len()).unwrap().to_be_bytes());
+            stsz.extend_from_slice(&1u32.to_be_bytes());
+            let mut co64 = vec![0u8; 4];
+            co64.extend_from_slice(&1u32.to_be_bytes());
+            co64.extend_from_slice(&mdat_payload_off.to_be_bytes());
+            let stbl = [bmff_box_bytes(b"stsz", &stsz), bmff_box_bytes(b"co64", &co64)].concat();
+            let trak = bmff_box_bytes(
+                b"trak",
+                &bmff_box_bytes(b"mdia", &bmff_box_bytes(b"minf", &bmff_box_bytes(b"stbl", &stbl))),
+            );
+            moov_payload.extend_from_slice(&trak);
+        }
+        let moov = bmff_box_bytes(b"moov", &moov_payload);
+
+        let mut out = [ftyp, mdat, moov].concat();
+        if let Some(jpeg) = prvw_jpeg {
+            let mut prvw_payload = vec![0u8; 4]; // u32 unknown
+            prvw_payload.extend_from_slice(&1u16.to_be_bytes());
+            prvw_payload.extend_from_slice(&0u16.to_be_bytes()); // width (unused by parser)
+            prvw_payload.extend_from_slice(&0u16.to_be_bytes()); // height
+            prvw_payload.extend_from_slice(&1u16.to_be_bytes());
+            prvw_payload.extend_from_slice(&u32::try_from(jpeg.len()).unwrap().to_be_bytes());
+            prvw_payload.extend_from_slice(jpeg);
+            let mut uuid_payload = CR3_PRVW_UUID.to_vec();
+            uuid_payload.extend_from_slice(&[0u8; 8]);
+            uuid_payload.extend_from_slice(&bmff_box_bytes(b"PRVW", &prvw_payload));
+            out.extend_from_slice(&bmff_box_bytes(b"uuid", &uuid_payload));
+        }
+        out
+    }
+
+    /// CR3 box walk yields the PRVW range: decode reads box headers + moov + the JPEG,
+    /// never the multi-MiB scan prefix.
+    #[test]
+    fn cr3_prvw_preview_decodes_without_scan() {
+        let _guard = CACHE_ENV_LOCK.lock().unwrap();
+        raw_embed_test_reset_read_counter();
+        let dir = tempfile::tempdir().unwrap();
+        let jpeg = noise_jpeg_bytes(dir.path(), 512);
+        assert!(jpeg.len() as u64 >= MIN_IFD_PREVIEW_BYTES);
+        let blob = fake_cr3(None, Some(&jpeg), None, 8 * 1024 * 1024);
+        let path = dir.path().join("fake.cr3");
+        fs::write(&path, &blob).unwrap();
+
+        let (img, label, fallback) =
+            try_embedded_jpeg_best_debug(&path, false).expect("cr3 preview decodes");
+        assert_eq!(label, "cr3_preview");
+        assert!(!fallback);
+        assert!(img.width() >= 256, "decoded {}x{}", img.width(), img.height());
+        let bytes = raw_embed_test_total_read_bytes();
+        let budget = (jpeg.len() + 64 * 1024) as u64;
+        assert!(
+            bytes <= budget,
+            "read {bytes} bytes > budget {budget} — fell back to scan?"
+        );
+    }
+
+    /// The full-size JPEG track in mdat outranks a smaller PRVW preview.
+    #[test]
+    fn cr3_track_jpeg_preferred_when_larger() {
+        let _guard = CACHE_ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let prvw = noise_jpeg_bytes(dir.path(), 512);
+        let track_dir = dir.path().join("track");
+        fs::create_dir(&track_dir).unwrap();
+        let track = noise_jpeg_bytes(&track_dir, 768);
+        assert!(track.len() > prvw.len());
+        let blob = fake_cr3(Some(&track), Some(&prvw), None, 1024);
+        let path = dir.path().join("fake_track.cr3");
+        fs::write(&path, &blob).unwrap();
+
+        let (img, label, _) =
+            try_embedded_jpeg_best_debug(&path, false).expect("cr3 track decodes");
+        assert_eq!(label, "cr3_preview");
+        assert!(
+            img.width() >= 700,
+            "expected full-size track JPEG (768px), got {}x{}",
+            img.width(),
+            img.height()
+        );
+    }
+
+    /// Orientation comes from the CMT1 (EXIF IFD0) box inside moov's Canon-metadata uuid.
+    #[test]
+    fn cr3_orientation_from_cmt1() {
+        let dir = tempfile::tempdir().unwrap();
+        let blob = fake_cr3(None, None, Some(6), 0);
+        let path = dir.path().join("fake_orient.cr3");
+        fs::write(&path, &blob).unwrap();
+        assert_eq!(raw_exif_orientation(&path), Some(Orientation::Rotate90));
     }
 
     /// Manual benchmark against real RAW files:

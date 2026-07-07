@@ -1,12 +1,57 @@
 import { describe, expect, it } from "vitest"
 import {
   capGridPaths,
+  extendRangeSelection,
   gridDimensions,
   navigateGridIndex,
   parseGridArrowDirection,
   rangeSelectPaths,
   togglePathInOrder,
 } from "./filmstripSelection"
+
+describe("extendRangeSelection", () => {
+  const paths = ["/a", "/b", "/c", "/d"]
+
+  it("grows the range away from the anchor", () => {
+    expect(extendRangeSelection(1, 1, 1, paths)).toEqual({
+      paths: ["/b", "/c"],
+      leadIndex: 2,
+    })
+    expect(extendRangeSelection(1, 2, 1, paths)).toEqual({
+      paths: ["/b", "/c", "/d"],
+      leadIndex: 3,
+    })
+  })
+
+  it("shrinks back toward the anchor when reversing", () => {
+    expect(extendRangeSelection(1, 3, -1, paths)).toEqual({
+      paths: ["/b", "/c"],
+      leadIndex: 2,
+    })
+  })
+
+  it("crosses the anchor and extends the other way", () => {
+    expect(extendRangeSelection(1, 1, -1, paths)).toEqual({
+      paths: ["/a", "/b"],
+      leadIndex: 0,
+    })
+  })
+
+  it("clamps at both ends", () => {
+    expect(extendRangeSelection(1, 3, 1, paths)).toEqual({
+      paths: ["/b", "/c", "/d"],
+      leadIndex: 3,
+    })
+    expect(extendRangeSelection(1, 0, -1, paths)).toEqual({
+      paths: ["/a", "/b"],
+      leadIndex: 0,
+    })
+  })
+
+  it("returns null for an empty list", () => {
+    expect(extendRangeSelection(0, 0, 1, [])).toBeNull()
+  })
+})
 
 describe("capGridPaths", () => {
   it("preserves order and slices first N", () => {

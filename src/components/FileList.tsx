@@ -34,6 +34,7 @@ import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { useNavigationHeat } from "../lib/useNavigationHeat";
 import {
   capGridPaths,
+  extendRangeSelection,
   gridDimensions,
   navigateGridIndex,
   rangeSelectPaths,
@@ -199,14 +200,14 @@ const FilmstripThumb = memo(function FilmstripThumb({
       onPointerEnter={handlePointerEnter}
     >
       <div
-        className={`flex w-[6.5rem] flex-col overflow-hidden rounded-md border-2 bg-white text-left shadow-sm transition-[border-color,box-shadow] dark:bg-zinc-900 ${
+        className={`flex w-[5.5rem] flex-col overflow-hidden rounded-lg bg-[#1b1c21] transition-shadow ${
           selected
             ? isActive
-              ? "border-blue-600 ring-2 ring-blue-500/40 dark:border-blue-500"
-              : "border-blue-400/90 ring-1 ring-blue-400/30 dark:border-blue-400/70"
+              ? "ring-2 ring-blue-500"
+              : "ring-2 ring-blue-500/50"
             : stars > 0
-              ? "border-amber-400/80 dark:border-amber-600/70"
-              : "border-zinc-300 hover:border-zinc-400 dark:border-zinc-600 dark:hover:border-zinc-500"
+              ? "ring-1 ring-amber-500/50"
+              : "ring-1 ring-white/[0.08] hover:ring-white/[0.25]"
         }`}
       >
         <button
@@ -215,13 +216,13 @@ const FilmstripThumb = memo(function FilmstripThumb({
           title={name}
           aria-label={`Select ${name}${stars > 0 ? `, rated ${stars} of 5` : ", not rated"}`}
           aria-current={selected ? "true" : undefined}
-          className="relative flex h-[4.25rem] shrink-0 flex-col overflow-hidden p-0.5"
+          className="relative block h-14 w-full shrink-0 overflow-hidden p-0"
         >
           {src && !loadError ? (
             <img
               src={src}
               alt=""
-              className="pointer-events-none h-full min-h-0 w-full rounded object-cover"
+              className="pointer-events-none h-full w-full object-cover"
             />
           ) : (
             <span className="flex h-full items-center justify-center px-1 text-center font-mono text-[10px] leading-tight text-zinc-500">
@@ -230,25 +231,15 @@ const FilmstripThumb = memo(function FilmstripThumb({
           )}
           {stars > 0 ? (
             <span
-              className="pointer-events-none absolute right-1 top-1 flex min-w-[1.25rem] items-center justify-center rounded-md border border-amber-600/25 bg-amber-500 px-1 py-0.5 text-[9px] font-bold leading-none text-white shadow-sm dark:border-amber-400/30 dark:bg-amber-600"
+              className="pointer-events-none absolute right-1 top-1 flex min-w-[1.1rem] items-center justify-center rounded bg-amber-500/90 px-1 py-0.5 text-[9px] font-bold leading-none text-black"
               aria-hidden
             >
               {stars}
             </span>
           ) : null}
         </button>
-        <p
-          className="shrink-0 border-t border-zinc-200 bg-white px-1 py-0.5 text-center font-mono text-[10px] leading-tight text-zinc-700 dark:border-zinc-600 dark:bg-zinc-900 dark:text-zinc-300"
-          title={name}
-        >
-          <span className="block truncate">{name}</span>
-        </p>
         <div
-          className={`relative z-10 flex min-h-[1.75rem] shrink-0 justify-center gap-px border-t py-0.5 ${
-            stars > 0
-              ? "border-amber-200/90 bg-amber-50 dark:border-amber-800/60 dark:bg-amber-950/45"
-              : "border-zinc-200 bg-zinc-100 dark:border-zinc-600 dark:bg-zinc-800/90"
-          }`}
+          className="flex h-5 shrink-0 items-stretch justify-center gap-px border-t border-black/40 bg-black/30"
           role="group"
           aria-label={
             stars > 0 ? `Rated ${stars} of 5, ${name}` : `Not rated, ${name}`
@@ -261,10 +252,10 @@ const FilmstripThumb = memo(function FilmstripThumb({
               onClick={onStarClick(n)}
               aria-label={`Rate ${n} star${n === 1 ? "" : "s"}`}
               aria-pressed={stars === n}
-              className={`min-w-0 flex-1 rounded px-0 py-1 text-[12px] leading-none transition-colors ${
+              className={`min-w-0 flex-1 text-[10px] leading-none transition-colors ${
                 n <= stars
-                  ? "text-amber-500 hover:text-amber-400 dark:text-amber-400 dark:hover:text-amber-300"
-                  : "text-zinc-400 hover:text-zinc-500 dark:text-zinc-500 dark:hover:text-zinc-400"
+                  ? "text-amber-400 hover:text-amber-300"
+                  : "text-zinc-600 hover:text-zinc-300"
               }`}
             >
               {n <= stars ? "★" : "☆"}
@@ -278,7 +269,7 @@ const FilmstripThumb = memo(function FilmstripThumb({
 
 interface FileListProps {
   folderPath: string | null;
-  /** Library root from “Open folder…” — ratings DB lives under `{libraryRoot}/.betterbridge/`. */
+  /** Metadata root — ratings DB lives under `{libraryRoot}/.betterbridge/`. Same as `folderPath`: each folder carries its own metadata. */
   libraryRoot: string | null;
 }
 
@@ -291,6 +282,8 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
   const [activePath, setActivePath] = useState<string | null>(null);
   const selectionAnchorIndexRef = useRef(0);
+  /** Moving end of a shift range selection; the anchor stays fixed while Shift+Arrow grows/shrinks. */
+  const selectionLeadIndexRef = useRef(0);
   const thumbMapRef = useRef(new Map<string, string>());
   const [thumbVersion, setThumbVersion] = useState(0);
   /** Paths where `ensure_thumbnail` failed — counts toward “thumb phase done”. */
@@ -326,7 +319,12 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
   const prevViewPathsForSelectionRef = useRef<string[]>([]);
   /** Sharp preview layer finished decoding (on top of filmstrip thumb underlay). */
   const [sharpPreviewReady, setSharpPreviewReady] = useState(false);
-  const [otherFilesListHidden, setOtherFilesListHidden] = useState(false);
+  /** Non-image files are tucked away by default — toggled from the toolbar pill. */
+  const [otherFilesListHidden, setOtherFilesListHidden] = useState(true);
+  /** Filter/sort controls live in a toolbar popover instead of permanent chrome. */
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  /** Spacebar fullscreen loupe — all navigation/rating shortcuts stay active inside it. */
+  const [fullscreenPreview, setFullscreenPreview] = useState(false);
 
   /** Selection + read-ahead paths: protected from preview LRU eviction; queued decodes outside it are dropped. */
   const previewWindowRef = useRef<Set<string>>(new Set());
@@ -456,7 +454,9 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
       setFlagVersion((v) => v + 1);
       setFilterSortVersion((v) => v + 1);
       setFullFallbackPath(null);
-      setOtherFilesListHidden(false);
+      setOtherFilesListHidden(true);
+      setFiltersOpen(false);
+      setFullscreenPreview(false);
       prefetchingPreviewRef.current.clear();
       thumbInFlightRef.current.clear();
       previewWindowRef.current.clear();
@@ -481,7 +481,9 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     setFlagVersion((v) => v + 1);
     setFilterSortVersion((v) => v + 1);
     setFullFallbackPath(null);
-    setOtherFilesListHidden(false);
+    setOtherFilesListHidden(true);
+    setFiltersOpen(false);
+    setFullscreenPreview(false);
     prefetchingPreviewRef.current.clear();
     thumbInFlightRef.current.clear();
     previewWindowRef.current.clear();
@@ -879,11 +881,45 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
       if (selectedPaths.length < 2 || !activePath) return;
       setSelectedPaths([activePath]);
       const ix = viewPaths.indexOf(activePath);
-      if (ix >= 0) selectionAnchorIndexRef.current = ix;
+      if (ix >= 0) {
+        selectionAnchorIndexRef.current = ix;
+        selectionLeadIndexRef.current = ix;
+      }
     },
     onApplyGridRating: (stars) => {
       void applyRatingGrid(gridPaths, stars);
     },
+    onExtendSelection: (step) => {
+      const extended = extendRangeSelection(
+        selectionAnchorIndexRef.current,
+        selectionLeadIndexRef.current,
+        step,
+        viewPaths,
+      );
+      if (!extended) return;
+      selectionLeadIndexRef.current = extended.leadIndex;
+      setSelectedPaths(extended.paths);
+      const leadPath = viewPaths[extended.leadIndex];
+      if (leadPath) setActivePath(leadPath);
+    },
+    isFullscreen: () => fullscreenPreview,
+    onToggleFullscreen: () => {
+      // From the comparison grid, Space collapses to the active tile and opens it fullscreen.
+      if (selectedPaths.length >= 2) {
+        if (!activePath) return;
+        setSelectedPaths([activePath]);
+        const ix = viewPaths.indexOf(activePath);
+        if (ix >= 0) {
+          selectionAnchorIndexRef.current = ix;
+          selectionLeadIndexRef.current = ix;
+        }
+        setFullscreenPreview(true);
+        return;
+      }
+      if (selectedPaths.length === 0) return;
+      setFullscreenPreview((f) => !f);
+    },
+    onExitFullscreen: () => setFullscreenPreview(false),
   };
 
   const handleRateStar = useCallback(
@@ -893,6 +929,27 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     [applyRating],
   );
 
+  /**
+   * Native non-passive wheel listener: React's onWheel is passive, so it
+   * cannot preventDefault to redirect vertical wheel into horizontal scroll.
+   */
+  const filmstripWheelCleanupRef = useRef<(() => void) | null>(null);
+  const filmstripListRef = useCallback((el: HTMLUListElement | null) => {
+    filmstripWheelCleanupRef.current?.();
+    filmstripWheelCleanupRef.current = null;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      const delta =
+        Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      if (delta === 0) return;
+      e.preventDefault();
+      el.scrollLeft += e.deltaMode === WheelEvent.DOM_DELTA_LINE ? delta * 32 : delta;
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    filmstripWheelCleanupRef.current = () =>
+      el.removeEventListener("wheel", onWheel);
+  }, []);
+
   const handleSelectFilmstrip = useCallback(
     (path: string, e: MouseEvent) => {
       const idx = viewPaths.indexOf(path);
@@ -900,12 +957,15 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
       if (e.shiftKey) {
         const anchor = selectionAnchorIndexRef.current;
         setSelectedPaths(rangeSelectPaths(anchor, idx, viewPaths));
+        selectionLeadIndexRef.current = idx;
       } else if (e.metaKey || e.ctrlKey) {
         setSelectedPaths((prev) => togglePathInOrder(prev, path));
         selectionAnchorIndexRef.current = idx;
+        selectionLeadIndexRef.current = idx;
       } else {
         setSelectedPaths([path]);
         selectionAnchorIndexRef.current = idx;
+        selectionLeadIndexRef.current = idx;
       }
     },
     [viewPaths],
@@ -919,7 +979,10 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
       }
       setSelectedPaths([path]);
       const ix = viewPaths.indexOf(path);
-      if (ix >= 0) selectionAnchorIndexRef.current = ix;
+      if (ix >= 0) {
+        selectionAnchorIndexRef.current = ix;
+        selectionLeadIndexRef.current = ix;
+      }
     },
     [viewPaths],
   );
@@ -1046,6 +1109,11 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
     });
     prevViewPathsForSelectionRef.current = viewPaths;
   }, [viewPathsKey]);
+
+  /** Fullscreen loupe only makes sense for a single image (filters/selection can change underneath). */
+  useEffect(() => {
+    if (selectedPaths.length !== 1) setFullscreenPreview(false);
+  }, [selectedPaths]);
 
   useEffect(() => {
     if (selectedPaths.length < 2) {
@@ -1351,7 +1419,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
 
   if (!folderPath) {
     return (
-      <div className="text-zinc-600 dark:text-zinc-400">
+      <div className="flex flex-1 items-center justify-center p-6 text-sm text-zinc-500">
         <p>Select a folder in the sidebar to list files.</p>
       </div>
     );
@@ -1359,7 +1427,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
 
   if (error) {
     return (
-      <div className="text-zinc-600 dark:text-zinc-400">
+      <div className="flex flex-1 items-center justify-center p-6 text-sm text-zinc-500">
         <p>{error}</p>
       </div>
     );
@@ -1367,17 +1435,22 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
 
   if (entries === null) {
     return (
-      <div className="text-zinc-600 dark:text-zinc-400">
+      <div className="flex flex-1 items-center justify-center p-6 text-sm text-zinc-500">
         <p>Loading…</p>
       </div>
     );
   }
 
+  const activeFilterCount =
+    ratingFilterActiveRef.current.size + flagFilterActiveRef.current.size;
+  const selectedFlag = primaryPathForSingle
+    ? flagFromMaps(primaryPathForSingle, flagMapRef.current)
+    : null;
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-2">
-      <header className="flex shrink-0 flex-col gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-        <span className="text-sm font-medium text-zinc-600 dark:text-zinc-400">
+    <div className="flex min-h-0 flex-1 flex-col">
+      <header className="relative z-20 flex shrink-0 items-center gap-1.5 border-b border-white/[0.06] px-3 py-1.5">
+        <span className="min-w-0 truncate text-xs text-zinc-400">
           {viewPaths.length === images.length
             ? `${images.length} image${images.length === 1 ? "" : "s"}`
             : `${viewPaths.length} of ${images.length} image${images.length === 1 ? "" : "s"} shown`}
@@ -1385,117 +1458,143 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
             ? ` · ${other.length} other file${other.length === 1 ? "" : "s"}`
             : ""}
         </span>
-        {other.length > 0 ? (
-          otherFilesListHidden ? (
-            <button
-              type="button"
-              className="rounded border border-zinc-300 bg-white px-2 py-0.5 text-sm text-zinc-800 hover:bg-zinc-50 dark:border-zinc-600 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800"
-              onClick={handleShowOtherFilesList}
-              aria-label="Show other files list"
-            >
-              Show other files list
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="rounded border border-zinc-300 bg-white px-2 py-0.5 text-sm text-zinc-800 hover:bg-zinc-50 dark:border-zinc-600 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800"
-              onClick={handleHideOtherFilesList}
-              aria-label="Hide other files list"
-            >
-              Hide other files list
-            </button>
-          )
-        ) : null}
+        <span className="flex-1" />
         {primaryPathForSingle ? (
           <button
             type="button"
-            className="rounded border border-amber-400/80 bg-amber-50 px-2 py-0.5 font-mono text-xs text-amber-950 hover:bg-amber-100 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-100 dark:hover:bg-amber-900/60"
+            className="rounded-md px-2 py-1 font-mono text-[10px] text-zinc-500 hover:bg-white/[0.06] hover:text-amber-300"
             onClick={handleDebugSingleFile}
             aria-label="Temporary: log thumbnail pipeline debug JSON for selected file"
           >
             Debug single file
           </button>
         ) : null}
-        </div>
-
+        {other.length > 0 ? (
+          <button
+            type="button"
+            className={`rounded-md px-2 py-1 text-xs transition-colors ${
+              otherFilesListHidden
+                ? "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200"
+                : "bg-white/[0.08] text-zinc-100"
+            }`}
+            onClick={
+              otherFilesListHidden
+                ? handleShowOtherFilesList
+                : handleHideOtherFilesList
+            }
+            aria-label={
+              otherFilesListHidden
+                ? "Show other files list"
+                : "Hide other files list"
+            }
+            aria-pressed={!otherFilesListHidden}
+          >
+            Other files
+          </button>
+        ) : null}
         {images.length > 0 ? (
+          <button
+            type="button"
+            className={`flex items-center gap-1.5 rounded-md px-2 py-1 text-xs transition-colors ${
+              filtersOpen || activeFilterCount > 0
+                ? "bg-white/[0.08] text-zinc-100"
+                : "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200"
+            }`}
+            onClick={() => setFiltersOpen((o) => !o)}
+            aria-expanded={filtersOpen}
+            aria-controls="filter-sort-popover"
+            aria-label="Filter and sort images"
+          >
+            Filter &amp; sort
+            {activeFilterCount > 0 ? (
+              <span className="flex min-w-[1.1rem] items-center justify-center rounded-full bg-blue-500 px-1 py-0.5 text-[9px] font-bold leading-none text-white">
+                {activeFilterCount}
+              </span>
+            ) : null}
+          </button>
+        ) : null}
+
+        {filtersOpen && images.length > 0 ? (
           <div
-            className="flex flex-col gap-2 border-t border-zinc-200 pt-2 dark:border-zinc-600"
+            id="filter-sort-popover"
+            className="absolute right-2 top-full z-30 mt-1.5 flex w-72 flex-col gap-3 rounded-xl border border-white/[0.1] bg-[#1d1e24] p-3 shadow-2xl shadow-black/60"
             role="toolbar"
             aria-label="Filter and sort images"
           >
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[10px] font-semibold uppercase tracking-widest text-zinc-500">
                 Rating
               </span>
-              {[0, 1, 2, 3, 4, 5].map((n) => {
-                const active = ratingFilterActiveRef.current.has(n);
-                return (
-                  <button
-                    key={n}
-                    type="button"
-                    onClick={() => handleToggleRatingFilter(n)}
-                    onKeyDown={(e) => {
-                      if (e.key === " " || e.key === "Enter") {
-                        e.preventDefault();
-                        handleToggleRatingFilter(n);
-                      }
-                    }}
-                    aria-pressed={active}
-                    aria-label={`Filter rating ${n} star${n === 1 ? "" : "s"}`}
-                    className={`rounded-full border px-2 py-0.5 text-xs font-medium transition-colors ${
-                      active
-                        ? "border-amber-500 bg-amber-100 text-amber-950 dark:border-amber-500 dark:bg-amber-950/60 dark:text-amber-100"
-                        : "border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-50 dark:border-zinc-600 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                    }`}
-                  >
-                    ★{n}
-                  </button>
-                );
-              })}
+              <div className="flex flex-wrap items-center gap-1">
+                {[0, 1, 2, 3, 4, 5].map((n) => {
+                  const active = ratingFilterActiveRef.current.has(n);
+                  return (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => handleToggleRatingFilter(n)}
+                      onKeyDown={(e) => {
+                        if (e.key === " " || e.key === "Enter") {
+                          e.preventDefault();
+                          handleToggleRatingFilter(n);
+                        }
+                      }}
+                      aria-pressed={active}
+                      aria-label={`Filter rating ${n} star${n === 1 ? "" : "s"}`}
+                      className={`rounded-full px-2 py-0.5 text-xs font-medium transition-colors ${
+                        active
+                          ? "bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/60"
+                          : "text-zinc-300 ring-1 ring-white/[0.1] hover:bg-white/[0.06]"
+                      }`}
+                    >
+                      ★{n}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[10px] font-semibold uppercase tracking-widest text-zinc-500">
                 Flag
               </span>
-              {(
-                ["pick", "reject", "unflagged"] as const
-              ).map((key) => {
-                const active = flagFilterActiveRef.current.has(key);
-                const label =
-                  key === "pick"
-                    ? "Pick"
-                    : key === "reject"
-                      ? "Reject"
-                      : "Unflagged";
-                return (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => handleToggleFlagFilter(key)}
-                    onKeyDown={(e) => {
-                      if (e.key === " " || e.key === "Enter") {
-                        e.preventDefault();
-                        handleToggleFlagFilter(key);
-                      }
-                    }}
-                    aria-pressed={active}
-                    aria-label={`Filter ${label}`}
-                    className={`rounded-full border px-2 py-0.5 text-xs font-medium transition-colors ${
-                      active
-                        ? "border-amber-500 bg-amber-100 text-amber-950 dark:border-amber-500 dark:bg-amber-950/60 dark:text-amber-100"
-                        : "border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-50 dark:border-zinc-600 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                    }`}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
+              <div className="flex flex-wrap items-center gap-1">
+                {(["pick", "reject", "unflagged"] as const).map((key) => {
+                  const active = flagFilterActiveRef.current.has(key);
+                  const label =
+                    key === "pick"
+                      ? "Pick"
+                      : key === "reject"
+                        ? "Reject"
+                        : "Unflagged";
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => handleToggleFlagFilter(key)}
+                      onKeyDown={(e) => {
+                        if (e.key === " " || e.key === "Enter") {
+                          e.preventDefault();
+                          handleToggleFlagFilter(key);
+                        }
+                      }}
+                      aria-pressed={active}
+                      aria-label={`Filter ${label}`}
+                      className={`rounded-full px-2 py-0.5 text-xs font-medium transition-colors ${
+                        active
+                          ? "bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/60"
+                          : "text-zinc-300 ring-1 ring-white/[0.1] hover:bg-white/[0.06]"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-col gap-1.5">
               <label
                 htmlFor="filelist-sort"
-                className="text-xs font-medium text-zinc-500 dark:text-zinc-400"
+                className="text-[10px] font-semibold uppercase tracking-widest text-zinc-500"
               >
                 Sort
               </label>
@@ -1503,7 +1602,7 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
                 id="filelist-sort"
                 value={sortKeyRef.current}
                 onChange={handleSortChange}
-                className="rounded border border-zinc-300 bg-white px-2 py-1 text-sm text-zinc-900 dark:border-zinc-600 dark:bg-zinc-900 dark:text-zinc-100"
+                className="w-full rounded-md border border-white/[0.1] bg-[#141519] px-2 py-1 text-xs text-zinc-100"
                 aria-label="Sort images"
               >
                 <option value="filename-asc">Filename A→Z</option>
@@ -1515,114 +1614,130 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
                 <option value="rating-highest">Rating (highest first)</option>
                 <option value="rating-lowest">Rating (lowest first)</option>
               </select>
-              {primaryPathForSingle ? (
-                <div className="flex flex-wrap items-center gap-1 border-l border-zinc-300 pl-2 dark:border-zinc-600">
-                  <span className="text-xs text-zinc-500 dark:text-zinc-400">
-                    Selected
-                  </span>
-                  <button
-                    type="button"
-                    className="rounded border border-emerald-600/50 bg-emerald-50 px-2 py-0.5 text-xs text-emerald-950 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:text-emerald-100 dark:hover:bg-emerald-900/50"
-                    onClick={() => void applyFlag(primaryPathForSingle, FLAG_PICK)}
-                  >
-                    Pick
-                  </button>
-                  <button
-                    type="button"
-                    className="rounded border border-rose-600/50 bg-rose-50 px-2 py-0.5 text-xs text-rose-950 hover:bg-rose-100 dark:bg-rose-950/40 dark:text-rose-100 dark:hover:bg-rose-900/50"
-                    onClick={() =>
-                      void applyFlag(primaryPathForSingle, FLAG_REJECT)
-                    }
-                  >
-                    Reject
-                  </button>
-                  <button
-                    type="button"
-                    className="rounded border border-zinc-300 bg-white px-2 py-0.5 text-xs text-zinc-800 hover:bg-zinc-50 dark:border-zinc-600 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800"
-                    onClick={() => void applyFlag(primaryPathForSingle, 0)}
-                  >
-                    Clear flag
-                  </button>
-                </div>
-              ) : null}
             </div>
           </div>
         ) : null}
       </header>
 
-      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden rounded-lg border border-zinc-200 bg-white shadow-sm dark:border-zinc-700 dark:bg-zinc-900/40">
-        <div
-          className="relative min-h-0 flex-1 overflow-hidden bg-zinc-100 dark:bg-zinc-950"
-          role="region"
-          aria-label={
-            selectedPaths.length >= 2
-              ? "Image comparison grid"
-              : "Image preview"
-          }
-        >
-          {selectedPaths.length >= 2 && gridPaths.length > 0 ? (
-            <PreviewGrid
-              paths={gridPaths}
-              pathToName={pathToName}
-              getPreviewUrl={(p) => previewUrlMapRef.current.get(p) ?? null}
-              getStars={(p) => ratingMapRef.current.get(p) ?? 0}
-              activePath={activePath}
-            />
-          ) : selectedImage && (previewThumbUrl || previewSharpUrl) ? (
-            <>
-              {/*
-                Bounded Rust preview decodes far fewer pixels than the original file.
-                Filmstrip thumb stays on top until sharp preview onLoad (WebKit flash guard).
-              */}
-              {previewThumbUrl ? (
-                <img
-                  src={previewThumbUrl}
-                  alt=""
-                  decoding="async"
-                  className={`absolute inset-0 h-full w-full object-contain ${
-                    sharpPreviewReady ? "z-0 opacity-0" : "z-[2] opacity-100"
-                  }`}
-                  aria-hidden
-                />
-              ) : null}
-              {previewSharpUrl ? (
-                <img
-                  src={previewSharpUrl}
-                  alt={`Preview of ${selectedImage.name}`}
-                  loading="eager"
-                  decoding="async"
-                  fetchPriority="high"
-                  className={`absolute inset-0 h-full w-full object-contain ${
-                    sharpPreviewReady
-                      ? "z-[2] opacity-100"
-                      : "pointer-events-none invisible z-[1] opacity-0"
-                  }`}
-                  onLoad={() => setSharpPreviewReady(true)}
-                />
-              ) : null}
-            </>
-          ) : (
-            <div className="flex h-full items-center justify-center p-4 text-sm text-zinc-500 dark:text-zinc-400">
-              {images.length === 0 ? "No images in this folder." : "Loading…"}
-            </div>
-          )}
-        </div>
-
-        {images.length > 0 ? (
-          <div
-            className="shrink-0 border-t border-zinc-200 bg-zinc-50 px-2 pt-2 dark:border-zinc-700 dark:bg-zinc-900/80"
-            role="region"
-            aria-label="Image filmstrip"
-          >
+      <div
+        className="relative min-h-0 flex-1 overflow-hidden bg-[#0e0f12]"
+        role="region"
+        aria-label={
+          selectedPaths.length >= 2 ? "Image comparison grid" : "Image preview"
+        }
+      >
+        {selectedPaths.length >= 2 && gridPaths.length > 0 ? (
+          <PreviewGrid
+            paths={gridPaths}
+            pathToName={pathToName}
+            getPreviewUrl={(p) => previewUrlMapRef.current.get(p) ?? null}
+            getStars={(p) => ratingMapRef.current.get(p) ?? 0}
+            activePath={activePath}
+          />
+        ) : selectedImage && (previewThumbUrl || previewSharpUrl) ? (
+          <>
             {/*
-              Large bottom padding so the horizontal scrollbar track sits below the star row
-              (overlay scrollbars otherwise sit on top of the last row of pixels).
+              Bounded Rust preview decodes far fewer pixels than the original file.
+              Filmstrip thumb stays on top until sharp preview onLoad (WebKit flash guard).
             */}
-            <ul className="m-0 flex list-none gap-2 overflow-x-auto overflow-y-hidden pb-10 pt-0.5">
-              {viewIndices.map((idx) => {
-                const f = images[idx];
-                if (!f) return null;
-                return (
+            {previewThumbUrl ? (
+              <img
+                src={previewThumbUrl}
+                alt=""
+                decoding="async"
+                className={`absolute inset-0 h-full w-full object-contain ${
+                  sharpPreviewReady ? "z-0 opacity-0" : "z-[2] opacity-100"
+                }`}
+                aria-hidden
+              />
+            ) : null}
+            {previewSharpUrl ? (
+              <img
+                src={previewSharpUrl}
+                alt={`Preview of ${selectedImage.name}`}
+                loading="eager"
+                decoding="async"
+                fetchPriority="high"
+                className={`absolute inset-0 h-full w-full object-contain ${
+                  sharpPreviewReady
+                    ? "z-[2] opacity-100"
+                    : "pointer-events-none invisible z-[1] opacity-0"
+                }`}
+                onLoad={() => setSharpPreviewReady(true)}
+              />
+            ) : null}
+          </>
+        ) : (
+          <div className="flex h-full items-center justify-center p-4 text-sm text-zinc-500">
+            {images.length === 0 ? "No images in this folder." : "Loading…"}
+          </div>
+        )}
+
+        {selectedImage && selectedPaths.length === 1 ? (
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 z-[3] flex items-center gap-2 bg-gradient-to-t from-black/75 via-black/35 to-transparent px-3 pb-2 pt-8">
+            <span
+              className="min-w-0 truncate font-mono text-xs text-zinc-100"
+              title={selectedImage.name}
+            >
+              {selectedImage.name}
+            </span>
+            {(ratingMapRef.current.get(selectedImage.path) ?? 0) > 0 ? (
+              <span className="shrink-0 text-xs text-amber-400" aria-hidden>
+                {"★".repeat(ratingMapRef.current.get(selectedImage.path) ?? 0)}
+              </span>
+            ) : null}
+            <span className="flex-1" />
+            <div className="pointer-events-auto flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                className={`rounded-md px-2 py-1 text-xs font-medium transition-colors ${
+                  selectedFlag === "pick"
+                    ? "bg-emerald-500/25 text-emerald-300 ring-1 ring-emerald-500/60"
+                    : "bg-black/40 text-zinc-300 ring-1 ring-white/[0.12] hover:bg-emerald-500/15 hover:text-emerald-300"
+                }`}
+                onClick={() => void applyFlag(primaryPathForSingle!, FLAG_PICK)}
+              >
+                Pick
+              </button>
+              <button
+                type="button"
+                className={`rounded-md px-2 py-1 text-xs font-medium transition-colors ${
+                  selectedFlag === "reject"
+                    ? "bg-rose-500/25 text-rose-300 ring-1 ring-rose-500/60"
+                    : "bg-black/40 text-zinc-300 ring-1 ring-white/[0.12] hover:bg-rose-500/15 hover:text-rose-300"
+                }`}
+                onClick={() =>
+                  void applyFlag(primaryPathForSingle!, FLAG_REJECT)
+                }
+              >
+                Reject
+              </button>
+              <button
+                type="button"
+                className="rounded-md bg-black/40 px-2 py-1 text-xs font-medium text-zinc-300 ring-1 ring-white/[0.12] transition-colors hover:bg-white/[0.1]"
+                onClick={() => void applyFlag(primaryPathForSingle!, 0)}
+              >
+                Clear flag
+              </button>
+            </div>
+          </div>
+        ) : null}
+      </div>
+
+      {images.length > 0 ? (
+        <div
+          className="shrink-0 border-t border-white/[0.06] bg-[#101114] px-2 pt-2"
+          role="region"
+          aria-label="Image filmstrip"
+        >
+          <ul
+            ref={filmstripListRef}
+            className="m-0 flex list-none gap-1.5 overflow-x-auto overflow-y-hidden pb-2 pt-0.5"
+          >
+            {viewIndices.map((idx) => {
+              const f = images[idx];
+              if (!f) return null;
+              return (
                 <FilmstripThumb
                   key={f.path}
                   path={f.path}
@@ -1639,28 +1754,153 @@ export function FileList({ folderPath, libraryRoot }: FileListProps) {
                   prefetchedUrl={thumbMapRef.current.get(f.path) ?? null}
                   thumbFailed={thumbFailedMapRef.current.has(f.path)}
                 />
-                );
-              })}
-            </ul>
-          </div>
-        ) : null}
-      </div>
+              );
+            })}
+          </ul>
+        </div>
+      ) : null}
 
       {other.length > 0 && !otherFilesListHidden ? (
         <ul
-          className="m-0 max-h-40 shrink-0 list-none space-y-0.5 overflow-y-auto p-0"
+          className="m-0 max-h-32 shrink-0 list-none space-y-px overflow-y-auto border-t border-white/[0.06] bg-[#101114] p-1.5"
           role="list"
           aria-label="Non-image files in this folder"
         >
           {other.map((f) => (
             <li
               key={f.path}
-              className="rounded border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-sm text-zinc-950 dark:border-zinc-600 dark:bg-zinc-900 dark:text-zinc-100"
+              className="rounded-md px-2 py-1 font-mono text-xs text-zinc-400"
             >
               <span className="break-all">{f.name}</span>
             </li>
           ))}
         </ul>
+      ) : null}
+
+      {fullscreenPreview && selectedImage ? (
+        <div
+          className="fixed inset-0 z-50 flex flex-col bg-black"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Fullscreen preview of ${selectedImage.name}`}
+        >
+          <div
+            className="relative min-h-0 flex-1"
+            onClick={() => setFullscreenPreview(false)}
+          >
+            {previewThumbUrl ? (
+              <img
+                src={previewThumbUrl}
+                alt=""
+                decoding="async"
+                className={`absolute inset-0 h-full w-full object-contain ${
+                  sharpPreviewReady ? "z-0 opacity-0" : "z-[2] opacity-100"
+                }`}
+                aria-hidden
+              />
+            ) : null}
+            {previewSharpUrl ? (
+              <img
+                src={previewSharpUrl}
+                alt={`Preview of ${selectedImage.name}`}
+                loading="eager"
+                decoding="async"
+                fetchPriority="high"
+                className={`absolute inset-0 h-full w-full object-contain ${
+                  sharpPreviewReady
+                    ? "z-[2] opacity-100"
+                    : "pointer-events-none invisible z-[1] opacity-0"
+                }`}
+                onLoad={() => setSharpPreviewReady(true)}
+              />
+            ) : null}
+            {!previewThumbUrl && !previewSharpUrl ? (
+              <div className="flex h-full items-center justify-center text-sm text-zinc-500">
+                Loading…
+              </div>
+            ) : null}
+          </div>
+          <div className="flex shrink-0 items-center gap-3 border-t border-white/[0.08] bg-[#101114] px-4 py-2">
+            <span
+              className="min-w-0 truncate font-mono text-xs text-zinc-100"
+              title={selectedImage.name}
+            >
+              {selectedImage.name}
+            </span>
+            <span className="shrink-0 text-xs tabular-nums text-zinc-500">
+              {viewPaths.indexOf(selectedImage.path) + 1} / {viewPaths.length}
+            </span>
+            <span className="flex-1" />
+            <div
+              className="flex shrink-0 items-center"
+              role="group"
+              aria-label={
+                (ratingMapRef.current.get(selectedImage.path) ?? 0) > 0
+                  ? `Rated ${ratingMapRef.current.get(selectedImage.path)} of 5`
+                  : "Not rated"
+              }
+            >
+              {[1, 2, 3, 4, 5].map((n) => {
+                const stars = ratingMapRef.current.get(selectedImage.path) ?? 0;
+                return (
+                  <button
+                    key={n}
+                    type="button"
+                    onClick={() =>
+                      handleRateStar(
+                        selectedImage.path,
+                        stars === n ? 0 : n,
+                      )
+                    }
+                    aria-label={`Rate ${n} star${n === 1 ? "" : "s"}`}
+                    aria-pressed={stars === n}
+                    className={`px-1 text-base leading-none transition-colors ${
+                      n <= stars
+                        ? "text-amber-400 hover:text-amber-300"
+                        : "text-zinc-600 hover:text-zinc-300"
+                    }`}
+                  >
+                    {n <= stars ? "★" : "☆"}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                className={`rounded-md px-2 py-1 text-xs font-medium transition-colors ${
+                  selectedFlag === "pick"
+                    ? "bg-emerald-500/25 text-emerald-300 ring-1 ring-emerald-500/60"
+                    : "bg-black/40 text-zinc-300 ring-1 ring-white/[0.12] hover:bg-emerald-500/15 hover:text-emerald-300"
+                }`}
+                onClick={() => void applyFlag(selectedImage.path, FLAG_PICK)}
+              >
+                Pick
+              </button>
+              <button
+                type="button"
+                className={`rounded-md px-2 py-1 text-xs font-medium transition-colors ${
+                  selectedFlag === "reject"
+                    ? "bg-rose-500/25 text-rose-300 ring-1 ring-rose-500/60"
+                    : "bg-black/40 text-zinc-300 ring-1 ring-white/[0.12] hover:bg-rose-500/15 hover:text-rose-300"
+                }`}
+                onClick={() => void applyFlag(selectedImage.path, FLAG_REJECT)}
+              >
+                Reject
+              </button>
+              <button
+                type="button"
+                className="rounded-md bg-black/40 px-2 py-1 text-xs font-medium text-zinc-300 ring-1 ring-white/[0.12] transition-colors hover:bg-white/[0.1]"
+                onClick={() => void applyFlag(selectedImage.path, 0)}
+              >
+                Clear flag
+              </button>
+            </div>
+            <span className="shrink-0 text-[10px] text-zinc-600">
+              Space / Esc to close
+            </span>
+          </div>
+        </div>
       ) : null}
     </div>
   );

@@ -11,6 +11,7 @@ const IMAGE_EXT = new Set([
   "heic",
   "heif",
   "cr2",
+  "cr3",
   "nef",
   "nrw",
   "arw",

@@ -22,15 +22,15 @@ const PreviewTile = memo(function PreviewTile({
 
   return (
     <div
-      className={`flex min-h-0 min-w-0 flex-col overflow-hidden rounded-md border-2 bg-white shadow-sm transition-[border-color,box-shadow] dark:bg-zinc-900 ${
+      className={`flex min-h-0 min-w-0 flex-col overflow-hidden rounded-lg bg-[#15161a] transition-shadow ${
         isActive
-          ? "border-blue-600 ring-2 ring-blue-500/40 dark:border-blue-500"
-          : "border-zinc-300 dark:border-zinc-600"
+          ? "ring-2 ring-blue-500"
+          : "ring-1 ring-white/[0.08]"
       }`}
       data-preview-path={path}
       aria-current={isActive ? "true" : undefined}
     >
-      <div className="relative min-h-0 flex-1 overflow-hidden bg-zinc-50 dark:bg-zinc-950">
+      <div className="relative min-h-0 flex-1 overflow-hidden bg-[#0e0f12]">
         {imageUrl ? (
           <img
             src={imageUrl}
@@ -41,23 +41,19 @@ const PreviewTile = memo(function PreviewTile({
             onLoad={handleLoad}
           />
         ) : (
-          <div className="flex h-full min-h-[4rem] items-center justify-center p-2 text-center font-mono text-xs text-zinc-500 dark:text-zinc-400">
+          <div className="flex h-full min-h-[4rem] items-center justify-center p-2 text-center font-mono text-xs text-zinc-500">
             …
           </div>
         )}
       </div>
       <p
-        className="shrink-0 border-t border-zinc-200 bg-white px-1 py-0.5 text-center font-mono text-[10px] leading-tight text-zinc-700 dark:border-zinc-600 dark:bg-zinc-900 dark:text-zinc-300"
+        className="shrink-0 border-t border-black/40 bg-black/30 px-1 py-0.5 text-center font-mono text-[10px] leading-tight text-zinc-400"
         title={name}
       >
         <span className="block truncate">{name}</span>
       </p>
       <div
-        className={`relative z-10 flex min-h-[1.5rem] shrink-0 justify-center gap-px border-t py-0.5 ${
-          stars > 0
-            ? "border-amber-200/90 bg-amber-50 dark:border-amber-800/60 dark:bg-amber-950/45"
-            : "border-zinc-200 bg-zinc-100 dark:border-zinc-600 dark:bg-zinc-800/90"
-        }`}
+        className="relative z-10 flex min-h-[1.4rem] shrink-0 justify-center gap-px bg-black/30 py-0.5"
         role="group"
         aria-label={
           stars > 0 ? `Rated ${stars} of 5, ${name}` : `Not rated, ${name}`
@@ -67,9 +63,7 @@ const PreviewTile = memo(function PreviewTile({
           <span
             key={n}
             className={`min-w-0 flex-1 px-0 py-0.5 text-center text-[11px] leading-none ${
-              n <= stars
-                ? "text-amber-500 dark:text-amber-400"
-                : "text-zinc-300 dark:text-zinc-600"
+              n <= stars ? "text-amber-400" : "text-zinc-600"
             }`}
             aria-hidden
           >

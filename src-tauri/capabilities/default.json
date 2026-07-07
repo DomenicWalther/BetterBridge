@@ -9,6 +9,7 @@
     "dialog:default",
     "store:default",
     "allow-list-directory",
+    "allow-system-roots",
     "allow-thumbnails",
     "allow-ratings",
     "allow-capture-dates"

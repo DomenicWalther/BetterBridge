@@ -18,6 +18,16 @@ export function hasBlockingModifiers(e: {
   return e.shiftKey || e.ctrlKey || e.metaKey || e.altKey;
 }
 
+/** Shift alone (no ctrl/meta/alt) — the range-extend modifier for arrows. */
+export function isShiftOnlyModifier(e: {
+  shiftKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+}): boolean {
+  return e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
+}
+
 /** 0 = clear; 1–5 = set/toggle per resolveToggleRating. */
 const RATING_CODE_TO_STAR: Record<string, number> = {
   Digit0: 0,

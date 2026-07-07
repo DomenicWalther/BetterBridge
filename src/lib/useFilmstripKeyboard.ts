@@ -7,6 +7,7 @@ import {
 import {
   hasBlockingModifiers,
   isEditableFocused,
+  isShiftOnlyModifier,
   nextSelectablePath,
   parseArrowStep,
   parseRatingKey,
@@ -34,6 +35,12 @@ export type FilmstripKeyboardActions = {
   onNavigateGrid: (direction: GridArrowDirection) => void
   onCollapseMulti: () => void
   onApplyGridRating: (stars: number) => void
+  /** Shift+Arrow: extend range selection by one step from the anchor. */
+  onExtendSelection: (step: -1 | 1) => void
+  /** Fullscreen loupe (Spacebar): navigation/rating shortcuts stay active inside it. */
+  isFullscreen: () => boolean
+  onToggleFullscreen: () => void
+  onExitFullscreen: () => void
 }
 
 function shortcutsInactive(s: FilmstripKeyboardSnapshot): boolean {
@@ -70,6 +77,7 @@ export function useFilmstripKeyboard(options: {
   const arrowsHeldRef = useRef<Set<string>>(new Set())
   const lastArrowStepRef = useRef<-1 | 1 | null>(null)
   const lastGridDirectionRef = useRef<GridArrowDirection | null>(null)
+  const lastExtendStepRef = useRef<-1 | 1 | null>(null)
 
   useEffect(() => {
     const clearNavigationRepeat = () => {
@@ -81,6 +89,7 @@ export function useFilmstripKeyboard(options: {
     const clearArrowRepeatState = () => {
       lastArrowStepRef.current = null
       lastGridDirectionRef.current = null
+      lastExtendStepRef.current = null
       clearNavigationRepeat()
     }
 
@@ -138,7 +147,48 @@ export function useFilmstripKeyboard(options: {
       )
     }
 
+    const scheduleExtendArrowRepeat = () => {
+      clearNavigationRepeat()
+      if (lastExtendStepRef.current === null) return
+      const tick = () => {
+        if (arrowsHeldRef.current.size === 0) return
+        const snap = snapshotRef.current
+        if (!shortcutsInactive(snap)) {
+          const st = lastExtendStepRef.current
+          if (st !== null) actionsRef.current?.onExtendSelection(st)
+        }
+        navigationRepeatRef.current.repeatTimeout = setTimeout(
+          tick,
+          ARROW_REPEAT_INTERVAL_MS,
+        )
+      }
+      navigationRepeatRef.current.repeatTimeout = setTimeout(
+        tick,
+        ARROW_REPEAT_INITIAL_DELAY_MS,
+      )
+    }
+
     const onKeyDown = (e: KeyboardEvent) => {
+      const extendStep = parseArrowStep(e)
+      if (extendStep !== null && isShiftOnlyModifier(e)) {
+        if (e.repeat) {
+          e.preventDefault()
+          return
+        }
+        const s = snapshotRef.current
+        if (shortcutsInactive(s)) return
+        if (isEditableFocused(document.activeElement)) return
+
+        e.preventDefault()
+        arrowsHeldRef.current.add(e.code)
+        lastExtendStepRef.current = extendStep
+        lastArrowStepRef.current = null
+        lastGridDirectionRef.current = null
+        actionsRef.current?.onExtendSelection(extendStep)
+        scheduleExtendArrowRepeat()
+        return
+      }
+
       const gridDir = parseGridArrowDirection(e.code)
       if (gridDir !== null) {
         const s = snapshotRef.current
@@ -190,8 +240,31 @@ export function useFilmstripKeyboard(options: {
       if (isEditableFocused(document.activeElement)) return
       if (hasBlockingModifiers(e)) return
 
+      if (e.code === "Space") {
+        if (e.repeat) {
+          e.preventDefault()
+          return
+        }
+        // Let native Space behavior win in controls where it means something
+        // else (select dropdowns, filter popover buttons with own handlers).
+        const ae = document.activeElement
+        if (
+          ae instanceof HTMLElement &&
+          (ae.tagName === "SELECT" || ae.closest("#filter-sort-popover"))
+        )
+          return
+        e.preventDefault()
+        actionsRef.current?.onToggleFullscreen()
+        return
+      }
+
       if (e.code === "Escape") {
         const actions = actionsRef.current
+        if (actions?.isFullscreen()) {
+          e.preventDefault()
+          actions.onExitFullscreen()
+          return
+        }
         if (actions?.isMulti()) {
           e.preventDefault()
           actions.onCollapseMulti()

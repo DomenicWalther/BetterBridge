@@ -76,6 +76,68 @@ fn list_directory(path: String) -> Result<Vec<FsEntry>, String> {
     Ok(entries)
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemRoot {
+    pub name: String,
+    pub path: String,
+    /// "user" for quick-access folders, "drive" for volume roots.
+    pub kind: String,
+}
+
+/// Top-level entry points for the filesystem explorer: quick-access user
+/// folders followed by mounted drives.
+#[tauri::command]
+fn list_system_roots() -> Vec<SystemRoot> {
+    let mut roots = Vec::new();
+
+    let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    if let Some(home) = std::env::var_os(home_var) {
+        let home = PathBuf::from(home);
+        let quick: [(&str, Option<&str>); 5] = [
+            ("Home", None),
+            ("Desktop", Some("Desktop")),
+            ("Documents", Some("Documents")),
+            ("Downloads", Some("Downloads")),
+            ("Pictures", Some("Pictures")),
+        ];
+        for (label, sub) in quick {
+            let p = match sub {
+                Some(s) => home.join(s),
+                None => home.clone(),
+            };
+            if p.is_dir() {
+                roots.push(SystemRoot {
+                    name: label.to_string(),
+                    path: p.to_string_lossy().into_owned(),
+                    kind: "user".into(),
+                });
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    for letter in b'A'..=b'Z' {
+        let path = format!("{}:\\", letter as char);
+        if fs::metadata(&path).is_ok() {
+            roots.push(SystemRoot {
+                name: format!("{}:", letter as char),
+                path,
+                kind: "drive".into(),
+            });
+        }
+    }
+
+    #[cfg(not(windows))]
+    roots.push(SystemRoot {
+        name: "/".into(),
+        path: "/".into(),
+        kind: "drive".into(),
+    });
+
+    roots
+}
+
 /// Returns the cache path of the thumbnail JPEG. The webview loads it via the asset
 /// protocol — off the JS main thread, unlike parsing base64 data URLs out of JSON IPC.
 #[tauri::command]
@@ -212,6 +274,7 @@ pub fn run() {
         .manage(RatingsState::default())
         .invoke_handler(tauri::generate_handler![
             list_directory,
+            list_system_roots,
             ensure_thumbnail,
             ensure_preview,
             debug_single_file,

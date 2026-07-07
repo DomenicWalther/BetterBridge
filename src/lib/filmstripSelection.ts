@@ -50,6 +50,24 @@ export function rangeSelectPaths(
 }
 
 /**
+ * Shift+Arrow: move the lead end of a range selection by one step (clamped),
+ * keeping the anchor fixed — so extending then reversing shrinks the range.
+ */
+export function extendRangeSelection(
+  anchorIndex: number,
+  leadIndex: number,
+  step: -1 | 1,
+  imagePaths: string[],
+): { paths: string[]; leadIndex: number } | null {
+  if (imagePaths.length === 0) return null
+  const newLead = Math.max(0, Math.min(leadIndex + step, imagePaths.length - 1))
+  return {
+    paths: rangeSelectPaths(anchorIndex, newLead, imagePaths),
+    leadIndex: newLead,
+  }
+}
+
+/**
  * Toggle path membership in ordered selection. If removing would empty the set, keep `[path]` so one image stays selected.
  */
 export function togglePathInOrder(

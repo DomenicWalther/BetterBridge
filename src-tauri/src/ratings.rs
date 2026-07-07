@@ -53,6 +53,7 @@ pub fn is_image_filename(name: &str) -> bool {
             | "heic"
             | "heif"
             | "cr2"
+            | "cr3"
             | "nef"
             | "nrw"
             | "arw"
@@ -84,6 +85,12 @@ fn rel_path_from_root(root: &Path, file: &Path) -> Result<String, String> {
 
 fn betterbridge_dir(root: &Path) -> PathBuf {
     root.join(".betterbridge")
+}
+
+/// Reads must not litter browsed folders: only writes create the DB (writer
+/// thread via `open_or_create_db`); a missing DB simply means "no metadata yet".
+fn db_exists(root: &Path) -> bool {
+    betterbridge_dir(root).join("ratings.sqlite").exists()
 }
 
 fn open_or_create_db(root: &Path) -> Result<Connection, String> {
@@ -430,6 +437,9 @@ pub fn get_ratings_inner(state: &RatingsState, args: GetRatingsArgs) -> Result<V
         return Ok(vec![]);
     }
     let root_canon = canonical_root(&args.root_path)?;
+    if !db_exists(&root_canon) {
+        return Ok(vec![]);
+    }
     let mut rel_paths: Vec<String> = Vec::new();
     // Map rel_path → original path from the request (matches `list_directory` paths; not canonical).
     let mut rel_to_display: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -488,6 +498,9 @@ pub fn get_flags_inner(state: &RatingsState, args: GetFlagsArgs) -> Result<Vec<F
         return Ok(vec![]);
     }
     let root_canon = canonical_root(&args.root_path)?;
+    if !db_exists(&root_canon) {
+        return Ok(vec![]);
+    }
     let mut rel_paths: Vec<String> = Vec::new();
     let mut rel_to_display: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
